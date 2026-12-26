@@ -57,6 +57,7 @@ fn never_allocates_while_processing() {
                 elevation: (i as f32 * 0.3).sin() * 80.0,
                 distance: 0.2 + (i % 50) as f32,
                 doppler: i % 60 > 30,
+                mix: i % 40 > 20,
                 room: RoomConfig { kind, size: 1.0 + (i / 50) as f32 * 0.1, decay: 1.0 },
                 ..Default::default()
             };
@@ -75,17 +76,19 @@ fn never_allocates_while_processing() {
 #[test]
 fn block_size_does_not_matter() {
     let x = noise(9000);
-    let s = Settings { azimuth: 35.0, elevation: 10.0, ..Default::default() };
-    let mut reference: Option<[Vec<f32>; 2]> = None;
-    for block in [9000, 1, 17, 64, 480, 1024] {
-        let mut e = engine(48_000.0, 1);
-        let mut out = [vec![0.0; x.len()], vec![0.0; x.len()]];
-        let [l, r] = &mut out;
-        for ((x, l), r) in x.chunks(block).zip(l.chunks_mut(block)).zip(r.chunks_mut(block)) {
-            e.process(&s, &[x], l, r);
+    for mix in [false, true] {
+        let s = Settings { azimuth: 35.0, elevation: 10.0, mix, ..Default::default() };
+        let mut reference: Option<[Vec<f32>; 2]> = None;
+        for block in [9000, 1, 17, 64, 480, 1024] {
+            let mut e = engine(48_000.0, 1);
+            let mut out = [vec![0.0; x.len()], vec![0.0; x.len()]];
+            let [l, r] = &mut out;
+            for ((x, l), r) in x.chunks(block).zip(l.chunks_mut(block)).zip(r.chunks_mut(block)) {
+                e.process(&s, &[x], l, r);
+            }
+            assert!(out[0].iter().any(|v| v.abs() > 0.1));
+            assert!(*reference.get_or_insert_with(|| out.clone()) == out, "block size {block} changes the output, mix {mix}");
         }
-        assert!(out[0].iter().any(|v| v.abs() > 0.1));
-        assert!(*reference.get_or_insert_with(|| out.clone()) == out, "block size {block} changes the output");
     }
 }
 
@@ -138,6 +141,7 @@ fn wild_automation_stays_bounded() {
             head_pitch: next(-90.0, 90.0),
             head_roll: next(-180.0, 180.0),
             doppler: i % 7 == 0,
+            mix: i % 11 > 5,
         };
         e.process(&s, &[&x, &x], &mut l, &mut r);
         peak = l.iter().chain(&r).fold(peak, |p, v| if v.is_finite() { p.max(v.abs()) } else { f32::INFINITY });

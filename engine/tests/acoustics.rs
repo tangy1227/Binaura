@@ -166,25 +166,28 @@ fn clicks(tone: &[f32]) -> f32 {
     level(&hann, FS, 2500.0, 14_000.0) - level(&hann, FS, 960.0, 1040.0)
 }
 
-/// Play a 1 kHz tone (2 s) while the azimuth follows `path`, a function of time in samples.
-fn tone_along(kind: RoomKind, path: impl Fn(usize) -> f32) -> [Vec<f32>; 2] {
+/// Play a 1 kHz tone (2 s) with settings that depend on the time in samples.
+fn tone_with(settings: impl Fn(usize) -> Settings) -> [Vec<f32>; 2] {
     let x: Vec<f32> = (0..96_000).map(|i| 0.5 * (TAU * 1000.0 * i as f32 / FS).sin()).collect();
     let mut e = engine(FS, 1);
     let mut out = [vec![0.0; x.len()], vec![0.0; x.len()]];
     let [l, r] = &mut out;
     for (i, ((x, l), r)) in x.chunks(256).zip(l.chunks_mut(256)).zip(r.chunks_mut(256)).enumerate() {
-        e.process(&Settings { azimuth: path(i * 256), room: room(kind), ..Default::default() }, &[x], l, r);
+        e.process(&settings(i * 256), &[x], l, r);
     }
     out
 }
 
 #[test]
 fn moving_sources_do_not_click() {
+    // One turn per second.
+    let azimuth = |t: usize| (t as f32 / FS * 360.0 + 180.0).rem_euclid(360.0) - 180.0;
     for kind in [RoomKind::Off, RoomKind::Studio] {
-        // One turn per second.
-        let out = tone_along(kind, |t| (t as f32 / FS * 360.0 + 180.0).rem_euclid(360.0) - 180.0);
-        let noise = clicks(&out[0][24_000..89_536]);
-        assert!(noise < -80.0, "{kind:?}: {noise} dB");
+        for mix in [false, true] {
+            let out = tone_with(|t| Settings { azimuth: azimuth(t), mix, room: room(kind), ..Default::default() });
+            let noise = clicks(&out[0][24_000..89_536]);
+            assert!(noise < -80.0, "{kind:?}, mix {mix}: {noise} dB");
+        }
     }
 }
 
@@ -192,7 +195,8 @@ fn moving_sources_do_not_click() {
 fn a_sudden_jump_does_not_click() {
     const JUMP: usize = 48_128;
     for kind in [RoomKind::Off, RoomKind::Studio] {
-        let out = tone_along(kind, |t| if t < JUMP { 0.0 } else { 90.0 });
+        let azimuth = |t: usize| if t < JUMP { 0.0 } else { 90.0 };
+        let out = tone_with(|t| Settings { azimuth: azimuth(t), room: room(kind), ..Default::default() });
         for ear in &out {
             // A hard switch between the two positions reads -55 to -62 dB.
             let noise = clicks(&ear[JUMP - 3072..JUMP + 5120]);
@@ -206,6 +210,73 @@ fn a_sudden_jump_does_not_click() {
                 let steady = step(&ear[JUMP - 9600..JUMP]).max(step(&ear[JUMP + 9600..]));
                 let excess = 20.0 * (step(&ear[JUMP..JUMP + 9600]) / steady).log10();
                 assert!(excess < 0.5, "{excess} dB above the steady tone");
+            }
+        }
+    }
+}
+
+#[test]
+fn mix_mode_keeps_the_tone_and_survives_mono() {
+    let mut e = engine(FS, 1);
+    let mut ir = |az: f32| impulse(&mut e, &Settings { mix: true, ..dry(az, 0.0, 1.0) }, 1024);
+    let bands = |x: &[f32]| -> Vec<f32> {
+        let third = |i: i32| 1000.0 * 2f32.powf(i as f32 / 3.0);
+        (-10..=10).map(|i| 10f32.powf(level(x, FS, third(i) * 0.891, third(i) * 1.122) / 10.0)).collect()
+    };
+    for az in [0.0, 20.0, 45.0, 90.0, 130.0, -60.0] {
+        let [l, r] = ir(az);
+        let both: Vec<f32> = bands(&l).iter().zip(bands(&r)).map(|(l, r)| l + r).collect();
+        let mono: Vec<f32> = l.iter().zip(&r).map(|(l, r)| l + r).collect();
+        let (lo, hi) = both.iter().fold((f32::MAX, 0.0f32), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
+        assert!(10.0 * (hi / lo).log10() < 1.0, "{az} degrees: the tone varies by {} dB", 10.0 * (hi / lo).log10());
+        // A hard-panned signal reads 0 dB here, one in the middle +3 dB, the full set down to -9 dB.
+        let worst = bands(&mono).iter().zip(&both).map(|(m, b)| 10.0 * (m / b).log10()).fold(f32::MAX, f32::min);
+        assert!(worst > -1.5, "{az} degrees: {worst} dB is lost in mono");
+    }
+    // It still sounds from the side: above the bass the near ear is clearly louder, and in the bass it leads by
+    // most of the 0.9 ms of a real head. (Higher up it leads by less, or the two ears would cancel in mono.)
+    let side = ir(90.0);
+    assert!(level(&side[0], FS, 1500.0, 8000.0) - level(&side[1], FS, 1500.0, 8000.0) > 14.0);
+    let (l, r) = (spectrum(&side[0], 8192), spectrum(&side[1], 8192));
+    let k = (200.0 * 8192.0 / FS) as usize;
+    let lead = (l[k] * r[k].conj()).arg() / (TAU * k as f32 * FS / 8192.0);
+    assert!(lead > 700e-6, "{} us", lead * 1e6);
+    // But front and back are the same.
+    assert!(difference(&ir(45.0), &ir(135.0)) < -60.0);
+}
+
+#[test]
+fn switching_mix_mode_does_not_click() {
+    const SWITCH: usize = 48_128;
+    for kind in [RoomKind::Off, RoomKind::Studio] {
+        for azimuth in [0.0, 90.0] {
+            for first in [false, true] {
+                let mix = |t: usize| (t < SWITCH) == first;
+                let out = tone_with(|t| Settings { azimuth, mix: mix(t), room: room(kind), ..Default::default() });
+                for ear in &out {
+                    let noise = clicks(&ear[SWITCH - 3072..SWITCH + 5120]);
+                    assert!(noise < -75.0, "{kind:?}, {azimuth} degrees, from {first}: {noise} dB");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn filters_fit_into_the_fft() {
+    // What does not fit wraps around, and then the output depends on where in a hop the sound falls.
+    let mut e = engine(FS, 1);
+    for mix in [false, true] {
+        for azimuth in [20.0, 90.0] {
+            let s = Settings { mix, ..dry(azimuth, 0.0, 1.0) };
+            let first = impulse(&mut e, &s, 512);
+            for at in (1..64).step_by(6) {
+                let mut x = vec![0.0; at + 1];
+                x[at] = 1.0;
+                e.reset();
+                let later = render(&mut e, &s, &[&x], 511).map(|c| c[at..].to_vec());
+                let d = difference(&later, &first);
+                assert!(d < -45.0, "mix {mix}, {azimuth} degrees, {at} samples later: {d} dB");
             }
         }
     }

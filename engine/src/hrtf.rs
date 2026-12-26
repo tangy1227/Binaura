@@ -33,6 +33,20 @@ const SMOOTH: [f32; 7] = [1.0, 0.95, 0.80, 0.59, 0.35, 0.15, 0.04];
 /// Lateral-angle grid (5 degrees) on which the cone-of-confusion means are kept.
 const CONES: usize = 37;
 
+/// Mix mode: least level difference between the ears for a source at the side (dB), reached between these
+/// two frequencies. Below them the bass stays in the middle.
+const MIX_LEVEL: f32 = 15.0;
+const MIX_RAMP: (f32, f32) = (100.0, 1200.0);
+/// Mix mode: power of both ears together. 2 is the average of the full set; this much sounds as loud as the
+/// full set does for sources in front and at the side.
+const MIX_POWER: f32 = 2.24;
+/// Mix mode: ratio of the corner frequencies of the two all-pass filters that make the time difference.
+/// 3 keeps their phases within 60 degrees of each other, so that left and right hardly cancel in mono.
+const MIX_CORNERS: f32 = 3.0;
+/// The KU100's interaural delay at low frequencies for a source at the side, in seconds. In between it
+/// follows the sine of the lateral angle to within 20 us.
+const LOW_ITD: f32 = 924e-6;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HrtfOptions {
     /// 0 = the KU100's own magnitudes, 1 = magnitudes of the consensus ear.
@@ -125,6 +139,18 @@ pub struct HrtfSet {
     spectra: Vec<Complex32>,
     /// Seconds, `[dir][ear]`.
     delay: Vec<f32>,
+    mix: Mix,
+}
+
+/// Filters for mix mode. They hold what tells left from right and leave out the tone of the ear, so one
+/// entry per lateral angle is enough.
+struct Mix {
+    /// Level of each ear, minimum phase, `[cone][ear][bin]`. The power of both ears together is flat.
+    spectra: Vec<Complex32>,
+    /// Seconds by which these filters alone make the left ear lead at low frequencies.
+    lead: Vec<f32>,
+    /// Arrival time of a source straight ahead in the full set, in seconds.
+    delay: f32,
 }
 
 impl HrtfSet {
@@ -231,6 +257,30 @@ impl HrtfSet {
         let mut spec = vec![Complex32::default(); BINS];
         // Fade out before the Nyquist frequency.
         let (top, slope) = (23_500f32.min(0.499 * fs), 3500f32.min(0.075 * fs));
+        // Limit a filter to its share of the FFT and read its spectrum on the host's frequency grid. Reading
+        // it at f * scale is the same as physically scaling the ear.
+        let mut finish = |spec: &mut [Complex32], scale: f32, out: &mut [Complex32]| {
+            spec[0].im = 0.0;
+            spec[BINS - 1].im = 0.0;
+            inv.process(spec, &mut time).unwrap();
+            long_time.fill(0.0);
+            for (t, x) in time[..TAPS].iter().enumerate() {
+                let fade = ((TAPS - 1 - t) as f32 / 23.0).min((t + 1) as f32 / 8.0).min(1.0) * PI / 2.0;
+                long_time[t] = x / N as f32 * fade.sin().powi(2);
+            }
+            long.process(&mut long_time, &mut long_spec).unwrap();
+            for (k, o) in out.iter_mut().enumerate() {
+                let f = k as f32 * fs / fft_len as f32 * scale;
+                let x = f / ASSET_FS * 4096.0;
+                let edge = 1.0 - smoothstep((f - top) / slope + 1.0);
+                *o = if edge > 0.0 {
+                    let i = x as usize;
+                    (long_spec[i] * (1.0 - x.fract()) + long_spec[i + 1] * x.fract()) * edge
+                } else {
+                    Complex32::default()
+                };
+            }
+        };
         let shift = -2.0 * PI * (HEADROOM - a.pre) as f32 / N as f32;
         let mut change = [vec![0.0f32; BINS], vec![0.0f32; BINS]];
         let mut angle = [vec![0.0f32; BINS], vec![0.0f32; BINS]];
@@ -247,32 +297,77 @@ impl HrtfSet {
                     let p = common + share[k] * (angle[e][k] - common) + shift * k as f32;
                     spec[k] = h[at(d, e, k)] * Complex32::from_polar(change[e][k].exp(), p);
                 }
-                spec[0].im = 0.0;
-                spec[BINS - 1].im = 0.0;
-                inv.process(&mut spec, &mut time).unwrap();
-                long_time.fill(0.0);
-                for (t, x) in time[..TAPS].iter().enumerate() {
-                    let fade = ((TAPS - 1 - t) as f32 / 23.0).min((t + 1) as f32 / 8.0).min(1.0) * PI / 2.0;
-                    long_time[t] = x / N as f32 * fade.sin().powi(2);
-                }
-                long.process(&mut long_time, &mut long_spec).unwrap();
-                // Read the spectrum on the host's frequency grid; reading it at f * ear_size is the
-                // same as physically scaling the ear.
-                let out = &mut spectra[(d * 2 + e) * bins..][..bins];
-                for (k, o) in out.iter_mut().enumerate() {
-                    let f = k as f32 * fs / fft_len as f32 * opt.ear_size;
-                    let x = f / ASSET_FS * 4096.0;
-                    let edge = 1.0 - smoothstep((f - top) / slope + 1.0);
-                    *o = if edge > 0.0 {
-                        let i = x as usize;
-                        (long_spec[i] * (1.0 - x.fract()) + long_spec[i + 1] * x.fract()) * edge
-                    } else {
-                        Complex32::default()
-                    };
-                }
+                finish(&mut spec, opt.ear_size, &mut spectra[(d * 2 + e) * bins..][..bins]);
             }
         }
-        Self { fs, bins, n_az: a.n_az, n_el: a.n_el, el0: a.el0, d_el: a.d_el, spectra, delay: a.delay }
+
+        // Mix mode: the level difference between the ears that all directions with the same lateral angle
+        // share, with the power of both ears together made flat.
+        let mut mix = vec![Complex32::default(); CONES * 2 * bins];
+        let mut lead = vec![0.0f32; CONES];
+        let difference = |c: usize, k: usize| cone[(c * 2) * BINS + k] - cone[(c * 2 + 1) * BINS + k];
+        for c in 0..CONES {
+            let side = (c as f32 * 5.0 - 90.0).to_radians().sin();
+            for k in 0..BINS {
+                let reach = (k / 8).max(2);
+                let near = k.saturating_sub(reach)..=(k + reach).min(BINS - 1);
+                let n = near.clone().count() as f32;
+                // Left and right mirrored exactly, so that the middle is the same in both ears.
+                let ild = near.map(|k| 0.5 * (difference(c, k) - difference(CONES - 1 - c, k))).sum::<f32>() / n;
+                let least = MIX_LEVEL * side.abs() * log_ramp(hz(k), MIX_RAMP.0, MIX_RAMP.1);
+                let ild = side.signum() * ((ild * side.signum()).max(0.0).powi(4) + least.powi(4)).powf(0.25);
+                let ratio = 10f32.powf(ild / 10.0);
+                change[0][k] = 0.5 * (MIX_POWER * ratio / (1.0 + ratio)).ln();
+                change[1][k] = 0.5 * (MIX_POWER / (1.0 + ratio)).ln();
+            }
+            let (mut num, mut den) = (0.0, 0.0);
+            for e in 0..2 {
+                phase.compute(&change[e], &mut angle[e]);
+                for k in 0..BINS {
+                    let p = angle[e][k] - 2.0 * PI * HEADROOM as f32 / N as f32 * k as f32;
+                    spec[k] = Complex32::from_polar(change[e][k].exp(), p);
+                }
+                finish(&mut spec, 1.0, &mut mix[(c * 2 + e) * bins..][..bins]);
+            }
+            for k in 2..6 {
+                let w = 2.0 * PI * hz(k);
+                num += w * (angle[0][k] - angle[1][k]);
+                den += w * w;
+            }
+            lead[c] = num / den;
+        }
+        let ahead = (-a.el0 / a.d_el).round() as usize * a.n_az;
+        let mix = Mix { spectra: mix, lead, delay: 0.5 * (a.delay[ahead * 2] + a.delay[ahead * 2 + 1]) };
+        Self { fs, bins, n_az: a.n_az, n_el: a.n_el, el0: a.el0, d_el: a.d_el, spectra, delay: a.delay, mix }
+    }
+
+    /// Like [`HrtfSet::filter`] for mix mode: a source keeps its tone wherever it is, and left and right can
+    /// be added up. Only the left/right part of `dir` matters. Allocation-free.
+    pub fn filter_mix(&self, dir: [f32; 3], itd_scale: f32, shape: [&[f32]; 2], out: &mut [Vec<Complex32>; 2]) {
+        let side = dir[1].clamp(-1.0, 1.0);
+        let x = ((side.asin().to_degrees() + 90.0) / 5.0).clamp(0.0, (CONES - 1) as f32 - 1e-3);
+        let (c, t) = (x as usize, x.fract());
+        // The level filters already delay the far ear a little; two all-pass filters make up the rest. They
+        // give the full delay in the bass and let it shrink as frequency rises.
+        let itd = LOW_ITD * side * itd_scale - (self.mix.lead[c] * (1.0 - t) + self.mix.lead[c + 1] * t);
+        let far = PI * itd.abs() / (1.0 - 1.0 / MIX_CORNERS);
+        let step = self.fs / ((self.bins - 1) * 2) as f32;
+        let turn = Complex32::from_polar(1.0, -2.0 * PI * step * self.mix.delay);
+        for e in 0..2 {
+            let row = |c: usize| &self.mix.spectra[(c * 2 + e) * self.bins..][..self.bins];
+            let (lo, hi) = (row(c), row(c + 1));
+            // One over the corner frequency of this ear's all-pass filter; 0 for a source in the middle.
+            let period = if (itd >= 0.0) == (e == 0) { far / MIX_CORNERS } else { far };
+            let mut rot = Complex32::new(1.0, 0.0);
+            for (k, o) in out[e][..self.bins].iter_mut().enumerate() {
+                let x = k as f32 * step * period;
+                let all_pass = Complex32::new(1.0 - x * x, -2.0 * x) / (1.0 + x * x);
+                *o = (lo[k] * (1.0 - t) + hi[k] * t) * all_pass * rot * shape[e][k];
+                rot *= turn;
+            }
+            out[e][0].im = 0.0;
+            out[e][self.bins - 1].im = 0.0;
+        }
     }
 
     pub fn bins(&self) -> usize {

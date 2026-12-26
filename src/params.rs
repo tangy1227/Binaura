@@ -77,6 +77,9 @@ pub struct SpatializerParams {
 
     #[id = "doppler"]
     pub doppler: BoolParam,
+    /// Even tone and a clean mono sum instead of height and front/back.
+    #[id = "mix_mode"]
+    pub mix_mode: BoolParam,
     #[id = "gain"]
     pub gain: FloatParam,
 }
@@ -163,6 +166,7 @@ impl Default for SpatializerParams {
             head_roll: angle("Head Roll", 180.0),
 
             doppler: BoolParam::new("Doppler", engine.doppler),
+            mix_mode: BoolParam::new("Mix Mode", engine.mix),
             gain: decibels("Gain", 30.0).with_smoother(SmoothingStyle::Logarithmic(50.0)),
         }
     }
@@ -193,6 +197,7 @@ impl SpatializerParams {
             head_pitch: self.head_pitch.value(),
             head_roll: self.head_roll.value(),
             doppler: self.doppler.value(),
+            mix: self.mix_mode.value(),
         }
     }
 

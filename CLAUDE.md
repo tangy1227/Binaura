@@ -50,12 +50,12 @@ Workspace members: the plugin (root), `engine/` (all signal processing, no plugi
 
 **Plugin (`src/`)** is a thin wrapper. `params.rs` declares the parameters and converts them to engine settings. `lib.rs` feeds audio to the engine, rebuilds the HRTF filters in a background task when *Ears*, *Cue Contrast* or *Ear Size* change, feeds the window's level meter, and translates sessions saved by versions 0.1 and 0.2 (`filter_state`). Parameter `#[id]` strings are stored in sessions: never change them.
 
-**Window (`src/editor.rs`)** implements nih-plug's `Editor` trait directly on **egui-baseview 0.7** (egui 0.36), because `nih_plug_egui` at the pinned commit is on egui 0.31 and the widget crate is on 0.36. It draws the `ui` crate's `PositionPad` (azimuth; the L/R dots show where each channel lands) and `ElevationStrip`, Width and Gain sliders and a level meter. Every change goes through `ParamSetter` begin/set/end. Key capture is off so host shortcuts (space bar) keep working. It does not show the other parameters yet (distance, room, ears, ...): those are only in the host's parameter list.
+**Window (`src/editor.rs`)** implements nih-plug's `Editor` trait directly on **egui-baseview 0.7** (egui 0.36), because `nih_plug_egui` at the pinned commit is on egui 0.31 and the widget crate is on 0.36. It draws the `ui` crate's `PositionPad` (azimuth; the L/R dots show where each channel lands) and `ElevationStrip`, Width and Gain sliders and a level meter. Every change goes through `ParamSetter` begin/set/end. Key capture is off so host shortcuts (space bar) keep working. It does not show the other parameters yet (distance, room, ears, mix mode, ...): those are only in the host's parameter list.
 
 **Engine (`engine/src/`)**, in signal order:
 1. `engine.rs`: smooths the controls, works out where each arrival comes from (direct sound, 24 reflections, 16 directions of reverberation; per input channel) and convolves them all in one overlap-save loop with a fixed hop (64 samples at 48 kHz) that is independent of the host's block size.
 2. `delay.rs`: delay lines with fractional reads. `room.rs`: image sources, wall losses, source directivity. `late.rs`: feedback delay network.
-3. `hrtf.rs`: builds the filter set from the embedded `assets/hrtf.bin` (about 0.1 s, never on the audio thread) and interpolates it per direction (allocation-free). `nearfield.rs`: level changes for close sources.
+3. `hrtf.rs`: builds the filter set from the embedded `assets/hrtf.bin` (about 0.1 s, never on the audio thread) and interpolates it per direction (allocation-free). `nearfield.rs`: level changes for close sources. `filter_mix` is the direct sound's filter in *Mix Mode* (trial, off by default): tone kept, mono-safe, no front/back or height; the room then gets a feed with less bass.
 
 Conventions: azimuth is positive to the **left**, x front, y left, z up; angles in degrees at the interface.
 

@@ -11,7 +11,7 @@ are there for that.
 | `clap-validator` crashes when the host changes block size, automates a parameter or moves the transport | 4 tests | none | none |
 | Noise added while a source circles once per second, 2 kHz tone (mean / worst 5 ms) | −33 / −24 dB | −37 / −27 dB | −62 / −53 dB |
 | Same, 6 kHz tone | −26 / −15 dB | −30 / −20 dB | −70 / −57 dB |
-| Average spectral difference from a listener's own ears (30 ARI / 20 SS2 people) | 3.57 / 4.23 dB | 3.56 / 4.22 dB | 3.10 / 3.48 dB, closer for all 50 |
+| Average spectral difference from a listener's own ears (30 ARI / 20 SS2 people) | 3.57 / 4.23 dB | 3.56 / 4.22 dB | 3.08 / 3.44 dB, closer for all 50 |
 | Front/back and up/down confusions, *model prediction* (own ears: 11 %) | 34.9 / 35.7 % | 35.0 / 35.5 % | 31.4 / 30.0 % |
 | Default direction | 44° left, 36° up | straight ahead | straight ahead |
 | Stereo input | mixed to mono | two sources | two sources |
@@ -59,6 +59,41 @@ The rooms were tuned against recordings made with the same dummy head in three r
 | Real small broadcast studio | 0.96 / 0.99 / 0.89 s | 0.12 / 0.09 | 15 ms |
 | **Chamber Hall** | 0.98 / 0.96 / 0.90 s | 0.18 / 0.08 | 20 ms |
 
+## Mix mode (trial)
+
+*Mix Mode* in the host's parameter list, off by default. The normal sound colours a source differently in every
+direction, and parts of it cancel when left and right are added up. That is right for headphones and a problem
+in a mix that also has to work on speakers and in mono. Mix mode gives up front/back and height and keeps the
+tone instead (`HrtfSet::filter_mix`, only for the direct sound):
+
+- **Level:** the difference between the ears that all directions equally far to the side share. For a source at
+  90° it is at least 15 dB above 1.2 kHz; this minimum shrinks to nothing at 100 Hz. The power of both ears
+  together is flat.
+- **Time:** the full delay in the bass, less and less above it, so that the ears never cancel much. Two
+  all-pass filters do this without changing the level.
+- **Room:** reflections and tail stay as they are but lose their bass below 300 Hz, where a few strong
+  reflections colour the sound most.
+
+At 1.5 m, third octaves from 100 Hz to 10 kHz, worst of eight directions at the side:
+
+| | Panning | 3D | Mix mode |
+|---|---|---|---|
+| Tone of a source varies by, without room / in the Studio | 0 dB | 12.4 / 12.5 dB | 0.4 / 3.2 dB |
+| Same after a mono sum | 0 dB | 14.8 / 15.5 dB | 3.3 / 4.7 dB |
+| Largest loss in mono compared with a hard-panned source | 0 dB | 9.0 / 5.8 dB | 1.2 / 1.6 dB |
+| Tone of what is in the middle of a stereo track, Stereo Width 60–180° | 0 dB | 13.1 / 14.3 dB | 3.3 / 4.7 dB |
+| Seven equal parts spread out instead of all in the middle, *model*: easier to hear by, headphones / speakers | 3.2 / 2.8 dB | 3.1 / 2.8 dB | 3.3 / 2.8 dB |
+| Same, only the part that stays in the middle | 0.6 / 0.8 dB | 1.4 / 1.8 dB | 1.0 / 1.1 dB |
+| A source at 90° on headphones is heard at, by time / by level, *model* | one ear only | 90° / 47° | 44° / 75° |
+| Difference from a listener's own ears, 30 ARI / 20 SS2 people, source at 3.25 m | 5.54 / 7.00 dB | 2.97 / 3.31 dB | 4.00 / 4.93 dB |
+| Same people, front/back and up/down confusions, *model* | 37.8 / 39.9 % | 31.4 / 30.1 % | 37.8 / 39.9 % |
+
+So mix mode fixes tone and mono, but parts are no less crowded than with panning. What it adds to panning is
+that on headphones a source at the side reaches both ears, with time and level differences like those of a real
+one, only weaker. The room costs separation (2.9 / 2.5 dB in the Studio), so turn it off to compare with a pan
+pot. `renders/7_*` and `renders/8_*` play panning, 3D and mix mode at the same loudness, each followed by its
+mono sum.
+
 ## Controls worth knowing
 
 The plugin window sets direction, stereo width and gain. The other controls are in the host's parameter list for now.
@@ -71,6 +106,8 @@ The plugin window sets direction, stereo width and gain. The other controls are 
 - **Stereo Width**: angle between the two input channels. Set it to 0 for a mono sound on a stereo track,
   otherwise it is heard as two sources.
 - **Ears**: switches between the average human and the KU100.
+- **Mix Mode**: even tone and a clean mono sum instead of front/back and height, see above. Elevation then only
+  moves a source at the side towards the middle, and Cue Contrast and Ear Size only affect the room.
 
 ## Limits
 

@@ -5,7 +5,7 @@
 //! IN may be `impulse` to capture the binaural impulse response (add fs=48000 to choose the rate).
 //! Continuous keys take a constant or a sweep over the length of the input: `az=30` or `az=0..360`.
 //!   az el dist width level head yaw pitch roll      position, width (deg), room level, head size
-//!   room=off|studio|living|chamber|hall  size=1 decay=1  doppler=1
+//!   room=off|studio|living|chamber|hall  size=1 decay=1  doppler=1  mix=1 (mix mode)
 //!   consensus=1 contrast=1.3 ear=1                   HRTF options
 //!   gain=0 (dB)  tail=1.5 (s)  mono=1 (downmix)  block=512 (processing block size)
 //! OUT is 32-bit float stereo, latency-compensated and never normalised.
@@ -38,7 +38,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     assert!(args.len() >= 2, "usage: render IN.wav|impulse OUT.wav [key=value ...]");
     let opts: HashMap<&str, &str> = args[2..].iter().map(|a| a.split_once('=').expect("options look like key=value")).collect();
-    let known = "az el dist width level head yaw pitch roll room size decay doppler consensus contrast ear gain tail mono block fs";
+    let known = "az el dist width level head yaw pitch roll room size decay doppler consensus contrast ear gain tail mono block fs mix";
     for key in opts.keys() {
         assert!(known.split(' ').any(|k| k == *key), "unknown option {key}; known: {known}");
     }
@@ -97,6 +97,7 @@ fn main() {
             head_pitch: sweep("pitch", d.head_pitch, t),
             head_roll: sweep("roll", d.head_roll, t),
             doppler: num("doppler", 0.0) > 0.0,
+            mix: num("mix", 0.0) > 0.0,
         };
         let block: Vec<&[f32]> = input.iter().map(|c| &c[at..end]).collect();
         engine.process(&settings, &block, &mut left[at..end], &mut right[at..end]);

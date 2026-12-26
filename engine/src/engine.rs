@@ -17,6 +17,9 @@ const PATHS: usize = 1 + IMAGES;
 const GROUPS: usize = 4;
 /// Below this distance the overall level stops rising; interaural and direct/reverberant cues go on.
 const LOUDEST: f32 = 0.5;
+/// Mix mode takes the bass out of the room below this frequency (Hz). Down there a few strong reflections
+/// interfere with the direct sound and colour it.
+const MIX_ROOM_CORNER: f32 = 300.0;
 
 /// Everything a host can automate. Angles in degrees; azimuth is positive to the left (SOFA).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -36,6 +39,9 @@ pub struct Settings {
     pub head_pitch: f32,
     pub head_roll: f32,
     pub doppler: bool,
+    /// Mix mode: the direct sound keeps its tone in every direction and survives a mono sum, at the price
+    /// of height and front/back. Reflections and reverberation stay three-dimensional but lose their bass.
+    pub mix: bool,
 }
 
 impl Default for Settings {
@@ -52,6 +58,7 @@ impl Default for Settings {
             head_pitch: 0.0,
             head_roll: 0.0,
             doppler: false,
+            mix: false,
         }
     }
 }
@@ -129,6 +136,12 @@ pub struct Engine {
     smoothing: f32,
 
     sources: Vec<DelayLine>,
+    /// What reflections and reverberation are made from: the same as `sources`, with less bass in mix mode.
+    room_feed: Vec<DelayLine>,
+    /// Two one-pole low-passes per source, subtracted from the room feed.
+    room_bass: Vec<[f32; 2]>,
+    /// 0 = full bass in the room, 1 = mix mode; glides.
+    lean: f32,
     paths: Vec<Path>,
     late_out: Vec<Vec<f32>>,
     late_history: Vec<Vec<f32>>,
@@ -144,6 +157,7 @@ pub struct Engine {
     wet: f32,
     turn: usize,
     primed: bool,
+    mix: bool,
 
     input: Vec<Vec<f32>>,
     output: [Vec<f32>; 2],
@@ -251,6 +265,9 @@ impl Engine {
             pose: Pose { value: targets, inner: targets },
             smoothing: 1.0 - (-(hop as f32) / (0.010 * fs)).exp(),
             sources: (0..channels).map(|_| DelayLine::new((0.45 * fs) as usize)).collect(),
+            room_feed: (0..channels).map(|_| DelayLine::new((0.45 * fs) as usize)).collect(),
+            room_bass: vec![[0.0; 2]; channels],
+            lean: 0.0,
             paths: (0..channels * PATHS).map(|_| path()).collect(),
             late_out: vec![vec![0.0; hop]; LINES],
             late_history: vec![vec![0.0; n]; LINES],
@@ -263,6 +280,7 @@ impl Engine {
             wet: 0.0,
             turn: 0,
             primed: false,
+            mix: settings.mix,
             input: vec![vec![0.0; hop]; channels],
             output: [vec![0.0; hop], vec![0.0; hop]],
             fill: 0,
@@ -314,6 +332,8 @@ impl Engine {
     /// Forget all audio. The next block starts at the current settings without gliding there.
     pub fn reset(&mut self) {
         self.sources.iter_mut().for_each(DelayLine::clear);
+        self.room_feed.iter_mut().for_each(DelayLine::clear);
+        self.room_bass.fill([0.0; 2]);
         for p in &mut self.paths {
             p.history.fill(0.0);
             p.shelf_state = 0.0;
@@ -413,7 +433,11 @@ impl Engine {
         let delay = delay.min(self.sources[source].max_delay(self.hop));
         let path = &mut self.paths[i];
         let shape: [&[f32]; 2] = if kind == 0 { [&self.shape[0], &self.shape[1]] } else { [&self.flat, &self.flat] };
-        self.hrtf.filter(dir, itd, shape, &mut path.next);
+        if kind == 0 && self.mix {
+            self.hrtf.filter_mix(dir, itd, shape, &mut path.next);
+        } else {
+            self.hrtf.filter(dir, itd, shape, &mut path.next);
+        }
         let hops = if kind == 0 { 1 } else { GROUPS };
         path.fade = hops;
         path.span = hops;
@@ -442,6 +466,10 @@ impl Engine {
         if self.pose.advance(s, self.smoothing) {
             self.paths.iter_mut().for_each(|p| p.pending = true);
         }
+        if s.mix != self.mix {
+            self.mix = s.mix;
+            self.paths.iter_mut().step_by(PATHS).for_each(|p| p.pending = true);
+        }
 
         // Room changes happen while the room is silent: fade out, reconfigure, fade in.
         let change = s.room != self.active_room;
@@ -457,6 +485,21 @@ impl Engine {
         let wet = self.wet > 0.0 || wet_from > 0.0;
 
         for (line, x) in self.sources.iter_mut().zip(&self.input) {
+            line.write(x);
+        }
+        let target = if s.mix { 1.0 } else { 0.0 };
+        let lean = if self.primed { self.lean } else { target };
+        self.lean = lean + (target - lean).clamp(-0.05, 0.05);
+        let step = (self.lean - lean) / hop as f32;
+        let pole = 1.0 - (-std::f32::consts::TAU * MIX_ROOM_CORNER / self.fs).exp();
+        for ((line, x), low) in self.room_feed.iter_mut().zip(&mut self.input).zip(&mut self.room_bass) {
+            for (n, v) in x.iter_mut().enumerate() {
+                let amount = lean + step * (n + 1) as f32;
+                for l in low.iter_mut() {
+                    *l += pole * (*v - *l);
+                    *v -= amount * *l;
+                }
+            }
             line.write(x);
         }
         self.turn = (self.turn + 1) % GROUPS;
@@ -495,7 +538,7 @@ impl Engine {
             }
             path.history.copy_within(hop.., 0);
             let block = &mut path.history[3 * hop..];
-            let line = &self.sources[i / PATHS];
+            let line = &if direct { &self.sources } else { &self.room_feed }[i / PATHS];
             if let Some(old) = path.jump_from.take() {
                 line.read(&self.sinc, old, 0.0, block);
                 line.read(&self.sinc, path.delay, 0.0, &mut self.time[..hop]);
@@ -534,7 +577,7 @@ impl Engine {
         }
 
         if wet {
-            self.late.process(&self.sources, &mut self.late_out);
+            self.late.process(&self.room_feed, &mut self.late_out);
             // The tail is timed from the moment of emission; the direct sound took r/c to get here.
             let r = norm(self.room.contain([self.pose.value[2].exp(), 0.0, 0.0]));
             let near = (self.pose.value[2].exp() / LOUDEST).min(1.0);
