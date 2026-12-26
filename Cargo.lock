@@ -166,6 +166,7 @@ dependencies = [
  "realfft",
  "ringbuf",
  "sofar",
+ "spatializer-engine",
 ]
 
 [[package]]
@@ -3124,6 +3125,15 @@ dependencies = [
  "rubato 1.0.1",
  "thiserror 2.0.18",
  "winnow 0.7.15",
+]
+
+[[package]]
+name = "spatializer-engine"
+version = "0.1.0"
+dependencies = [
+ "hound",
+ "realfft",
+ "sofar",
 ]
 
 [[package]]

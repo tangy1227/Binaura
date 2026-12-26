@@ -1,101 +1,62 @@
-use sofar::reader::{Filter, OpenOptions, Sofar};
-use sofar::render::Renderer;
+//! VST3/CLAP plugin around [`spatializer_engine`]. All signal processing lives in that crate.
 
-use nih_plug::prelude::*;
+mod params;
+
 use std::sync::Arc;
 
-/// Absolute path to the bundled SOFA HRIR dataset, resolved at compile time relative to the crate
-/// root (via `CARGO_MANIFEST_DIR`) so the plugin loads regardless of the host's working directory.
-const SOFA_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/SOFA-data/HRIR_FULL2DEG.sofa");
+use nih_plug::prelude::*;
+use nih_plug::wrapper::state::ParamValue;
+use parking_lot::Mutex;
+use spatializer_engine::{Engine, HrtfOptions, HrtfSet};
+
+use params::SpatializerParams;
+
+/// Samples handed to the engine at a time; host blocks may have any length.
+const CHUNK: usize = 256;
 
 struct Spatializer {
     params: Arc<SpatializerParams>,
-    sofa: Sofar,
-    render: Renderer,
+    engine: Option<Engine>,
+    input: [[f32; CHUNK]; 2],
+    /// What the filters in use were built for.
+    loaded: HrtfKey,
+    /// A background task is computing new filters.
+    building: bool,
+    exchange: Arc<Mutex<Exchange>>,
 }
 
-/// The [`Params`] derive macro gathers all of the information needed for the wrapper to know about
-/// the plugin's parameters, persistent serializable fields, and nested parameter groups. You can
-/// also easily implement [`Params`] by hand if you want to, for instance, have multiple instances
-/// of a parameters struct for multiple identical oscillators/filters/envelopes.
-#[derive(Params)]
-struct SpatializerParams {
-    /// The parameter's ID is used to identify the parameter in the wrapped plugin API. As long as
-    /// these IDs remain constant, you can rename and reorder these fields as you wish. The
-    /// parameters are exposed to the host in the same order they were defined. In this case, this
-    /// gain parameter is stored as linear gain while the values are displayed in decibels.
-    #[id = "gain"]
-    pub gain: FloatParam,
-    #[id = "FrontBack"]
-    pub frontback: FloatParam,
-    #[id = "LeftRight"]
-    pub leftright: FloatParam,
-    #[id = "UpDown"]
-    pub updown: FloatParam,
+#[derive(Clone, Copy, PartialEq, Default)]
+struct HrtfKey {
+    sample_rate: f32,
+    options: HrtfOptions,
 }
 
-///================================================================================================///
+/// Where the background thread leaves new filters and collects old ones, so that the audio thread neither
+/// allocates nor frees memory.
+#[derive(Default)]
+struct Exchange {
+    fresh: Option<(HrtfKey, Arc<HrtfSet>)>,
+    retired: Option<Arc<HrtfSet>>,
+}
+
+enum Task {
+    Build(HrtfKey),
+    FreeRetired,
+}
+
+fn build(key: HrtfKey) -> Arc<HrtfSet> {
+    Arc::new(HrtfSet::build(key.sample_rate, Engine::fft_len(key.sample_rate), &key.options))
+}
+
 impl Default for Spatializer {
-    fn default() -> Self {      
-        Self {
-            params: Arc::new(SpatializerParams::default()),
-            sofa: OpenOptions::new().open(SOFA_PATH).unwrap(),
-            render: Renderer::builder(128).build().unwrap(),
-        }
-    }
-}
-
-impl Default for SpatializerParams {
     fn default() -> Self {
         Self {
-            // This gain is stored as linear gain. NIH-plug comes with useful conversion functions
-            // to treat these kinds of parameters as if we were dealing with decibels. Storing this
-            // as decibels is easier to work with, but requires a conversion for every sample.
-            gain: FloatParam::new(
-                "Gain",
-                util::db_to_gain(0.0),
-                FloatRange::Skewed {
-                    min: util::db_to_gain(-30.0),
-                    max: util::db_to_gain(30.0),
-                    // This makes the range appear as if it was linear when displaying the values as
-                    // decibels
-                    factor: FloatRange::gain_skew_factor(-30.0, 30.0),
-                },
-            )
-            // Because the gain parameter is stored as linear gain instead of storing the value as
-            // decibels, we need logarithmic smoothing
-            .with_smoother(SmoothingStyle::Logarithmic(50.0))
-            .with_unit(" dB")
-            // There are many predefined formatters we can use here. If the gain was stored as
-            // decibels instead of as a linear gain value, we could have also used the
-            // `.with_step_size(0.1)` function to get internal rounding.
-            .with_value_to_string(formatters::v2s_f32_gain_to_db(2))
-            .with_string_to_value(formatters::s2v_f32_gain_to_db()),
-
-            frontback: FloatParam::new(
-                "Front-Back",
-                0.0,
-                FloatRange::Linear { min: -180.0, max: 180.0 },
-            )
-            .with_unit(" deg")
-            .with_smoother(SmoothingStyle::Linear(50.0)),
-
-            leftright: FloatParam::new(
-                "Left-Right",
-                0.0,
-                FloatRange::Linear { min: -180.0, max: 180.0 },
-            )
-            .with_unit(" deg")
-            .with_smoother(SmoothingStyle::Linear(50.0)),
-
-            updown: FloatParam::new(
-                "Up-Down",
-                0.0,
-                FloatRange::Linear { min: -180.0, max: 180.0 },
-            )
-            .with_unit(" deg")
-            .with_smoother(SmoothingStyle::Linear(50.0)),               
-
+            params: Arc::new(SpatializerParams::default()),
+            engine: None,
+            input: [[0.0; CHUNK]; 2],
+            loaded: HrtfKey::default(),
+            building: false,
+            exchange: Arc::default(),
         }
     }
 }
@@ -107,125 +68,144 @@ impl Plugin for Spatializer {
     const EMAIL: &'static str = "N/A";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 
-    // The first audio IO layout is used as the default. The other layouts may be selected either
-    // explicitly or automatically by the host or the user depending on the plugin API/backend.
     const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[
         AudioIOLayout {
-            main_input_channels: NonZeroU32::new(2), // mono input setting? default: 2
+            main_input_channels: NonZeroU32::new(2),
             main_output_channels: NonZeroU32::new(2),
-
-            aux_input_ports: &[],
-            aux_output_ports: &[],
-
-            // Individual ports and the layout as a whole can be named here. By default these names
-            // are generated as needed. This layout will be called 'Stereo', while the other one is
-            // given the name 'Mono' based no the number of input and output channels.
-            names: PortNames::const_default(),
+            names: PortNames { layout: Some("Stereo to binaural"), ..PortNames::const_default() },
+            ..AudioIOLayout::const_default()
+        },
+        AudioIOLayout {
+            main_input_channels: NonZeroU32::new(1),
+            main_output_channels: NonZeroU32::new(2),
+            names: PortNames { layout: Some("Mono to binaural"), ..PortNames::const_default() },
+            ..AudioIOLayout::const_default()
         },
     ];
 
-    const MIDI_INPUT: MidiConfig = MidiConfig::None;
-    const MIDI_OUTPUT: MidiConfig = MidiConfig::None;
-
     const SAMPLE_ACCURATE_AUTOMATION: bool = true;
 
-    // If the plugin can send or receive SysEx messages, it can define a type to wrap around those
-    // messages here. The type implements the `SysExMessage` trait, which allows conversion to and
-    // from plain byte buffers.
     type SysExMessage = ();
-    // More advanced plugins can use this to run expensive background tasks. See the field's
-    // documentation for more information. `()` means that the plugin does not have any background
-    // tasks.
-    type BackgroundTask = ();
+    type BackgroundTask = Task;
+
+    fn task_executor(&mut self) -> TaskExecutor<Self> {
+        let exchange = self.exchange.clone();
+        Box::new(move |task| match task {
+            Task::Build(key) => {
+                let set = build(key);
+                exchange.lock().fresh = Some((key, set));
+            }
+            Task::FreeRetired => {
+                // Take it out first: the lock must not be held while freeing.
+                let retired = exchange.lock().retired.take();
+                drop(retired);
+            }
+        })
+    }
 
     fn params(&self) -> Arc<dyn Params> {
         self.params.clone()
     }
 
+    /// The first version stored Cartesian coordinates (labelled as degrees) and had no room. Translate
+    /// its sessions so that sources stay where they were heard.
+    fn filter_state(state: &mut PluginState) {
+        let mut old = |id: &str| match state.params.remove(id) {
+            Some(ParamValue::F32(v)) => Some(v / -180.0 + 0.001),
+            _ => None,
+        };
+        if let (Some(x), Some(y), Some(z)) = (old("FrontBack"), old("LeftRight"), old("UpDown")) {
+            let mut set = |id: &str, value| state.params.insert(id.to_owned(), value);
+            set("azimuth", ParamValue::F32(y.atan2(x).to_degrees()));
+            set("elevation", ParamValue::F32(z.atan2(x.hypot(y)).to_degrees()));
+            set("distance", ParamValue::F32(1.0));
+            set("width", ParamValue::F32(0.0));
+            set("room", ParamValue::String("off".to_owned()));
+        }
+    }
+
     fn initialize(
         &mut self,
-        _audio_io_layout: &AudioIOLayout,
-        buffer_config: &BufferConfig,
-        _context: &mut impl InitContext<Self>,
+        layout: &AudioIOLayout,
+        config: &BufferConfig,
+        context: &mut impl InitContext<Self>,
     ) -> bool {
-        // Match both the HRIR set and the convolution renderer to the host's actual sample rate.
-        // sofar resamples the impulse responses to this rate on load, and the renderer must run at
-        // the same rate as the audio stream it processes.
-        let sample_rate = buffer_config.sample_rate;
-
-        // load in sofa dataset
-        let sofa = OpenOptions::new()
-            .sample_rate(sample_rate)
-            .open(SOFA_PATH)
-            .unwrap();
-        self.sofa = sofa;
-
-        // create method for calculating the convolution
-        let render = Renderer::builder(self.sofa.filter_len())
-            .with_sample_rate(sample_rate)
-            .with_partition_len(64)
-            .build()
-            .unwrap();
-        self.render = render;
-
+        if !Engine::RATES.contains(&config.sample_rate) {
+            nih_error!("Unsupported sample rate: {} Hz", config.sample_rate);
+            return false;
+        }
+        let channels = layout.main_input_channels.map_or(2, NonZeroU32::get) as usize;
+        let key = HrtfKey { sample_rate: config.sample_rate, options: self.params.hrtf_options() };
+        // Hosts call this often; only start over if something relevant changed.
+        if key != self.loaded || self.engine.as_ref().map(Engine::channels) != Some(channels) {
+            self.engine = Some(Engine::with_hrtf(key.sample_rate, channels, build(key)));
+            self.loaded = key;
+        }
+        if let Some(engine) = &self.engine {
+            context.set_latency_samples(engine.latency() as u32);
+        }
         true
+    }
+
+    fn reset(&mut self) {
+        if let Some(engine) = &mut self.engine {
+            engine.reset();
+        }
     }
 
     fn process(
         &mut self,
         buffer: &mut Buffer,
         _aux: &mut AuxiliaryBuffers,
-        _context: &mut impl ProcessContext<Self>,
+        context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
+        let Some(engine) = &mut self.engine else {
+            return ProcessStatus::Error("processing before initialization");
+        };
 
-        let buffer_slice: &mut [&mut [f32]] = buffer.as_slice();
-
-        // Mono processing: Combine the channels with average between corresponding rows
-        let combined_buffer: Vec<_> = buffer_slice[0]
-            .iter()
-            .zip(buffer_slice[1].iter())
-            .map(|(row1, row2)| (*row1 + *row2) / 2.0) // mono_sample.clamp(-1.0, 1.0)
-            .collect();
-
-        // The x,y,z parameter only can take in range from -1 to 1
-        // add 0.001 offset because there is no IR at position 0.0, 0.0 , 0.0
-        let x = self.params.frontback.value() / -180.0 + 0.001;  // front-back
-        let y = self.params.leftright.value() / -180.0 + 0.001;  // right-left
-        let z = self.params.updown.value() / -180.0 + 0.001;     // up-down 
-        let filt_len = self.sofa.filter_len();
-        let mut filter = Filter::new(filt_len);
-
-        // extract the IR, both left and right channels
-        self.sofa.filter(x, y, z, &mut filter);
-        
-        // feed IR to render. The filter and renderer are both sized from `self.sofa.filter_len()`,
-        // so set_filter only errors on a length mismatch that cannot occur here. Ignore the result
-        // rather than `unwrap()` to stay real-time-safe (no panics on the audio thread).
-        let _ = self.render.set_filter(&filter);
-
-        let mut left: Vec<f32> = vec![0.0; combined_buffer.len()];
-        let mut right: Vec<f32> = vec![0.0; combined_buffer.len()];
-        self.render
-            .process_block(&combined_buffer, &mut left, &mut right)
-            .unwrap();
-
-        // Modify the buffer in-place
-        buffer_slice[0].copy_from_slice(&left);
-        buffer_slice[1].copy_from_slice(&right);
-        for channel_samples in buffer.iter_samples() {
-            // Smoothing is optionally built into the parameters themselves
-            let gain = self.params.gain.smoothed.next();
-            for sample in channel_samples {
-                *sample *= gain;
+        if self.building {
+            // Never wait: if the other side holds the lock, the filters can come with the next block.
+            if let Some(mut slots) = self.exchange.try_lock() {
+                if slots.retired.is_none() {
+                    if let Some((key, set)) = slots.fresh.take() {
+                        self.building = false;
+                        // The sample rate may have changed since the task was started.
+                        slots.retired = Some(if key.sample_rate == self.loaded.sample_rate {
+                            self.loaded = key;
+                            engine.set_hrtf(set)
+                        } else {
+                            set
+                        });
+                        context.execute_background(Task::FreeRetired);
+                    }
+                }
             }
-        } 
-  
-        ProcessStatus::Normal
-    }
+        }
+        let wanted = HrtfKey { options: self.params.hrtf_options(), ..self.loaded };
+        if wanted != self.loaded && !self.building {
+            self.building = true;
+            context.execute_background(Task::Build(wanted));
+        }
 
-    // This can be used for cleaning up special resources like socket connections whenever the
-    // plugin is deactivated. Most plugins won't need to do anything here.
-    fn deactivate(&mut self) {}
+        let settings = self.params.settings();
+        let channels = engine.channels();
+        let [left, right] = buffer.as_slice() else {
+            return ProcessStatus::Error("expected a stereo output");
+        };
+        for (left, right) in left.chunks_mut(CHUNK).zip(right.chunks_mut(CHUNK)) {
+            let n = left.len();
+            self.input[0][..n].copy_from_slice(left);
+            self.input[1][..n].copy_from_slice(right);
+            let input = [&self.input[0][..n], &self.input[1][..n]];
+            engine.process(&settings, &input[..channels], left, right);
+            for (l, r) in left.iter_mut().zip(right) {
+                let gain = self.params.gain.smoothed.next();
+                *l *= gain;
+                *r *= gain;
+            }
+        }
+        ProcessStatus::Tail(engine.tail() as u32)
+    }
 }
 
 impl ClapPlugin for Spatializer {
@@ -249,3 +229,63 @@ impl Vst3Plugin for Spatializer {
 
 nih_export_clap!(Spatializer);
 nih_export_vst3!(Spatializer);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::params::{azimuth_to_text, text_to_azimuth};
+
+    #[test]
+    fn defaults_match_the_engine() {
+        let params = SpatializerParams::default();
+        assert_eq!(params.settings(), spatializer_engine::Settings::default());
+        assert_eq!(params.hrtf_options(), HrtfOptions::default());
+    }
+
+    #[test]
+    fn old_sessions_keep_their_direction() {
+        let load = |fb: f32, lr: f32, ud: f32| {
+            let params = [("FrontBack", fb), ("LeftRight", lr), ("UpDown", ud), ("gain", 0.5)];
+            let mut state = PluginState {
+                version: "0.1.0".into(),
+                params: params.map(|(id, v)| (id.to_owned(), ParamValue::F32(v))).into(),
+                fields: Default::default(),
+            };
+            Spatializer::filter_state(&mut state);
+            assert!(!state.params.contains_key("LeftRight"));
+            let get = |id: &str| match state.params[id] {
+                ParamValue::F32(v) => v,
+                _ => panic!("{id} should be a number"),
+            };
+            assert_eq!(get("gain"), 0.5);
+            (get("azimuth"), get("elevation"))
+        };
+        // The old code negated each value and used it as a coordinate: x front, y left, z up.
+        let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 0.5 && (a.1 - b.1).abs() < 0.5;
+        assert!(near(load(-180.0, 0.0, 0.0), (0.0, 0.0)));
+        assert!(near(load(0.0, -180.0, 0.0), (90.0, 0.0)));
+        assert!(near(load(0.0, 180.0, 0.0), (-90.0, 0.0)));
+        assert!(near(load(-90.0, 0.0, -90.0), (0.2, 45.0)));
+    }
+
+    #[test]
+    fn new_sessions_are_left_alone() {
+        let params = [("azimuth".to_owned(), ParamValue::F32(12.0))];
+        let mut state = PluginState { version: String::new(), params: params.into(), fields: Default::default() };
+        Spatializer::filter_state(&mut state);
+        assert_eq!(state.params.len(), 1);
+    }
+
+    #[test]
+    fn azimuth_reads_as_left_and_right() {
+        assert_eq!(azimuth_to_text(30.0), "30.0° L");
+        assert_eq!(azimuth_to_text(-45.5), "45.5° R");
+        assert_eq!(azimuth_to_text(0.0), "0.0°");
+        for v in [-120.0, -45.5, 0.0, 30.0, 180.0] {
+            assert_eq!(text_to_azimuth(&azimuth_to_text(v)), Some(v));
+        }
+        assert_eq!(text_to_azimuth("20 r"), Some(-20.0));
+        assert_eq!(text_to_azimuth("-20"), Some(-20.0));
+        assert_eq!(text_to_azimuth("left"), None);
+    }
+}

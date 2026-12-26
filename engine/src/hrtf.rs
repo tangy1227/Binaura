@@ -1,0 +1,373 @@
+//! HRTF set: built once per sample rate / option change (off the audio thread), then queried per path.
+//!
+//! The embedded asset (`tools/build_hrtf_asset.py`) holds delay-aligned KU100 responses and a
+//! "consensus" magnitude averaged over 93 people. Building a set combines them:
+//! the KU100 contributes phase and timing, the consensus contributes the spectral shape.
+
+use std::f32::consts::PI;
+
+use realfft::num_complex::Complex32;
+use realfft::RealFftPlanner;
+
+static ASSET: &[u8] = include_bytes!("../assets/hrtf.bin");
+
+/// Rate and FFT size at which the asset is processed, independent of the host rate.
+const ASSET_FS: f32 = 48_000.0;
+const N: usize = 512;
+const BINS: usize = N / 2 + 1;
+/// FFT size for the minimum-phase computation; larger than `N` to keep cepstral aliasing down.
+const NC: usize = 2048;
+/// Room left in front of the earliest arrival, in samples at 48 kHz. Fractional delays and level changes
+/// ring slightly ahead of the onset; without this headroom that ringing wraps around to the end of the
+/// filter and is heard as distortion. It also lets `itd_scale` push the nearer ear ahead.
+const HEADROOM: usize = 24;
+/// Length of a finished, delay-aligned response at 48 kHz, including the headroom. With the longest
+/// interaural delay it must stay below three quarters of the FFT (192 samples).
+const TAPS: usize = 148;
+/// Bins of the largest supported FFT (768 kHz).
+const MAX_BINS: usize = 2049;
+/// Largest gain that makes up for cancellation between neighbouring grid points.
+const MAX_MAKE_UP: f32 = 2.0;
+/// One half of the kernel (in bins) that smooths this gain over frequency.
+const SMOOTH: [f32; 7] = [1.0, 0.95, 0.80, 0.59, 0.35, 0.15, 0.04];
+/// Lateral-angle grid (5 degrees) on which the cone-of-confusion means are kept.
+const CONES: usize = 37;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HrtfOptions {
+    /// 0 = the KU100's own magnitudes, 1 = magnitudes of the consensus ear.
+    pub consensus: f32,
+    /// Scales the part of the spectrum that tells front from back and up from down. 1 = as measured.
+    pub contrast: f32,
+    /// Size of the listener's ears relative to the data; larger ears move spectral features down.
+    pub ear_size: f32,
+}
+
+impl Default for HrtfOptions {
+    fn default() -> Self {
+        Self { consensus: 1.0, contrast: 1.3, ear_size: 1.0 }
+    }
+}
+
+struct Asset {
+    n_az: usize,
+    n_el: usize,
+    taps: usize,
+    pre: usize,
+    el0: f32,
+    d_el: f32,
+    bands: Vec<f32>,
+    /// Seconds, `[dir][ear]`.
+    delay: Vec<f32>,
+    /// dB, `[dir][band]`, left ear.
+    consensus: Vec<f32>,
+    /// `[dir][ear][tap]`
+    ir: Vec<f32>,
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl Reader<'_> {
+    fn take<const K: usize>(&mut self) -> [u8; K] {
+        let (head, tail) = self.0.split_at(K);
+        self.0 = tail;
+        head.try_into().unwrap()
+    }
+    fn u32(&mut self) -> usize {
+        u32::from_le_bytes(self.take()) as usize
+    }
+    fn f32(&mut self) -> f32 {
+        f32::from_le_bytes(self.take())
+    }
+    fn i16(&mut self) -> f32 {
+        i16::from_le_bytes(self.take()) as f32
+    }
+}
+
+impl Asset {
+    /// The asset is compiled in, so a malformed one is a build error, not a runtime condition.
+    fn embedded() -> Self {
+        let mut r = Reader(ASSET);
+        assert_eq!(&r.take::<8>(), b"HRTFv1\0\0");
+        let (_fs, n_az, n_el, taps, pre, n_bands) = (r.u32(), r.u32(), r.u32(), r.u32(), r.u32(), r.u32());
+        let (el0, d_el, scale) = (r.f32(), r.f32(), r.f32());
+        let dirs = n_az * n_el;
+        let bands = (0..n_bands).map(|_| r.f32()).collect();
+        let delay = (0..dirs * 2).map(|_| r.f32()).collect();
+        let consensus = (0..dirs * n_bands).map(|_| r.i16() / 256.0).collect();
+        let ir = (0..dirs * 2 * taps).map(|_| r.i16() * scale).collect();
+        Self { n_az, n_el, taps, pre, el0, d_el, bands, delay, consensus, ir }
+    }
+}
+
+fn smoothstep(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// 0 below `lo`, 1 above `hi`, smooth in log frequency between them.
+fn log_ramp(f: f32, lo: f32, hi: f32) -> f32 {
+    smoothstep((f.max(1.0) / lo).ln() / (hi / lo).ln())
+}
+
+fn erb_rate(f: f32) -> f32 {
+    21.4 * (1.0 + 0.00437 * f).log10()
+}
+
+pub struct HrtfSet {
+    fs: f32,
+    bins: usize,
+    n_az: usize,
+    n_el: usize,
+    el0: f32,
+    d_el: f32,
+    /// Delay-aligned spectra at the host rate, `[dir][ear][bin]`.
+    spectra: Vec<Complex32>,
+    /// Seconds, `[dir][ear]`.
+    delay: Vec<f32>,
+}
+
+impl HrtfSet {
+    /// Build a set for `fft_len`-point filters at `fs`. Takes on the order of 100 ms: never call it
+    /// from the audio thread.
+    pub fn build(fs: f32, fft_len: usize, opt: &HrtfOptions) -> Self {
+        let a = Asset::embedded();
+        let dirs = a.n_az * a.n_el;
+        let hz = |k: usize| k as f32 * ASSET_FS / N as f32;
+        let at = |d: usize, e: usize, k: usize| (d * 2 + e) * BINS + k;
+        let mirror = |d: usize| d / a.n_az * a.n_az + (a.n_az - d % a.n_az) % a.n_az;
+
+        let mut planner = RealFftPlanner::<f32>::new();
+        let fwd = planner.plan_fft_forward(N);
+        let inv = planner.plan_fft_inverse(N);
+
+        // Measured spectra and their levels.
+        let mut h = vec![Complex32::default(); dirs * 2 * BINS];
+        let mut time = vec![0.0f32; N];
+        for (ir, out) in a.ir.chunks_exact(a.taps).zip(h.chunks_exact_mut(BINS)) {
+            time[..a.taps].copy_from_slice(ir);
+            time[a.taps..].fill(0.0);
+            fwd.process(&mut time, out).unwrap();
+        }
+        let measured: Vec<f32> = h.iter().map(|c| 10.0 * (c.norm_sqr() + 1e-18).log10()).collect();
+
+        // Target level: measured below 500 Hz, blending to the consensus ear by 1.5 kHz.
+        let band_pos: Vec<(usize, f32)> = (0..BINS)
+            .map(|k| {
+                let e = erb_rate(hz(k));
+                let hi = a.bands.partition_point(|&b| erb_rate(b) < e).clamp(1, a.bands.len() - 1);
+                let (e0, e1) = (erb_rate(a.bands[hi - 1]), erb_rate(a.bands[hi]));
+                (hi - 1, ((e - e0) / (e1 - e0)).clamp(0.0, 1.0))
+            })
+            .collect();
+        let mut level = measured.clone();
+        for d in 0..dirs {
+            for e in 0..2 {
+                let row = if e == 0 { d } else { mirror(d) } * a.bands.len();
+                for k in 0..BINS {
+                    let w = opt.consensus * log_ramp(hz(k), 500.0, 1500.0);
+                    let (b, t) = band_pos[k];
+                    let c = a.consensus[row + b] * (1.0 - t) + a.consensus[row + b + 1] * t;
+                    level[at(d, e, k)] += w * (c - level[at(d, e, k)]);
+                }
+            }
+        }
+
+        // Split each spectrum into the mean over its cone of confusion (left/right information) and the
+        // remainder (front/back and height), then scale the remainder.
+        let elevation = |d: usize| (a.el0 + a.d_el * (d / a.n_az) as f32).to_radians();
+        let area: Vec<f32> = (0..dirs).map(|d| elevation(d).cos()).collect();
+        let total: f32 = area.iter().sum();
+        let lateral: Vec<f32> = (0..dirs)
+            .map(|d| {
+                let az = (d % a.n_az) as f32 * 2.0 * PI / a.n_az as f32;
+                (az.sin() * elevation(d).cos()).asin().to_degrees()
+            })
+            .collect();
+        let mut cone = vec![0.0f32; CONES * 2 * BINS];
+        for (c, row) in cone.chunks_exact_mut(2 * BINS).enumerate() {
+            let centre = c as f32 * 5.0 - 90.0;
+            let mut sum = 0.0;
+            for d in 0..dirs {
+                let z = (lateral[d] - centre) / 4.0;
+                let w = area[d] * (-0.5 * z * z).exp();
+                if w > 1e-6 * area[d] {
+                    sum += w;
+                    let src = &level[at(d, 0, 0)..at(d + 1, 0, 0)];
+                    row.iter_mut().zip(src).for_each(|(r, s)| *r += w * s);
+                }
+            }
+            row.iter_mut().for_each(|r| *r /= sum);
+        }
+        for d in 0..dirs {
+            let x = ((lateral[d] + 90.0) / 5.0).clamp(0.0, (CONES - 1) as f32 - 1e-3);
+            let (c, t) = (x as usize, x.fract());
+            for i in 0..2 * BINS {
+                let mean = cone[c * 2 * BINS + i] * (1.0 - t) + cone[(c + 1) * 2 * BINS + i] * t;
+                let l = &mut level[d * 2 * BINS + i];
+                *l = mean + opt.contrast * (*l - mean);
+            }
+        }
+
+        // Keep the set neutral: no net colouration averaged over all directions above ~200 Hz.
+        for e in 0..2 {
+            for k in 0..BINS {
+                let p: f32 = (0..dirs).map(|d| area[d] * 10f32.powf(level[at(d, e, k)] / 10.0)).sum();
+                let keep = 1.0 / (1.0 + (200.0 / hz(k).max(1.0)).powi(4));
+                let g = 10.0 * (p / total).log10() * keep;
+                (0..dirs).for_each(|d| level[at(d, e, k)] -= g);
+            }
+        }
+
+        // Apply the level change as a filter. Its phase is minimum phase at high frequencies but shared
+        // by both ears at low ones, so it cannot alter the interaural time difference.
+        let mut phase = MinPhase::new(&mut planner);
+        let share: Vec<f32> = (0..BINS).map(|k| log_ramp(hz(k), 1500.0, 4000.0)).collect();
+        let long = planner.plan_fft_forward(4096);
+        let (mut long_time, mut long_spec) = (long.make_input_vec(), long.make_output_vec());
+        let bins = fft_len / 2 + 1;
+        assert!(bins <= MAX_BINS, "unsupported FFT length {fft_len}");
+        let mut spectra = vec![Complex32::default(); dirs * 2 * bins];
+        let mut spec = vec![Complex32::default(); BINS];
+        // Fade out before the Nyquist frequency.
+        let (top, slope) = (23_500f32.min(0.499 * fs), 3500f32.min(0.075 * fs));
+        let shift = -2.0 * PI * (HEADROOM - a.pre) as f32 / N as f32;
+        let mut change = [vec![0.0f32; BINS], vec![0.0f32; BINS]];
+        let mut angle = [vec![0.0f32; BINS], vec![0.0f32; BINS]];
+        for d in 0..dirs {
+            for e in 0..2 {
+                for k in 0..BINS {
+                    change[e][k] = (level[at(d, e, k)] - measured[at(d, e, k)]) / 20.0 * std::f32::consts::LN_10;
+                }
+                phase.compute(&change[e], &mut angle[e]);
+            }
+            for e in 0..2 {
+                for k in 0..BINS {
+                    let common = 0.5 * (angle[0][k] + angle[1][k]);
+                    let p = common + share[k] * (angle[e][k] - common) + shift * k as f32;
+                    spec[k] = h[at(d, e, k)] * Complex32::from_polar(change[e][k].exp(), p);
+                }
+                spec[0].im = 0.0;
+                spec[BINS - 1].im = 0.0;
+                inv.process(&mut spec, &mut time).unwrap();
+                long_time.fill(0.0);
+                for (t, x) in time[..TAPS].iter().enumerate() {
+                    let fade = ((TAPS - 1 - t) as f32 / 23.0).min((t + 1) as f32 / 8.0).min(1.0) * PI / 2.0;
+                    long_time[t] = x / N as f32 * fade.sin().powi(2);
+                }
+                long.process(&mut long_time, &mut long_spec).unwrap();
+                // Read the spectrum on the host's frequency grid; reading it at f * ear_size is the
+                // same as physically scaling the ear.
+                let out = &mut spectra[(d * 2 + e) * bins..][..bins];
+                for (k, o) in out.iter_mut().enumerate() {
+                    let f = k as f32 * fs / fft_len as f32 * opt.ear_size;
+                    let x = f / ASSET_FS * 4096.0;
+                    let edge = 1.0 - smoothstep((f - top) / slope + 1.0);
+                    *o = if edge > 0.0 {
+                        let i = x as usize;
+                        (long_spec[i] * (1.0 - x.fract()) + long_spec[i + 1] * x.fract()) * edge
+                    } else {
+                        Complex32::default()
+                    };
+                }
+            }
+        }
+        Self { fs, bins, n_az: a.n_az, n_el: a.n_el, el0: a.el0, d_el: a.d_el, spectra, delay: a.delay }
+    }
+
+    pub fn bins(&self) -> usize {
+        self.bins
+    }
+
+    /// Samples between the start of a filter and the earliest possible arrival at an ear.
+    pub fn pre_delay(fs: f32) -> f32 {
+        HEADROOM as f32 * fs / ASSET_FS
+    }
+
+    /// Filters for a source in direction `dir` (unit vector: x front, y left, z up).
+    ///
+    /// `itd_scale` stretches the interaural delay, `shape` is a real gain per bin for each ear.
+    /// Allocation-free.
+    pub fn filter(&self, dir: [f32; 3], itd_scale: f32, shape: [&[f32]; 2], out: &mut [Vec<Complex32>; 2]) {
+        let az = dir[1].atan2(dir[0]).to_degrees();
+        let el = dir[2].clamp(-1.0, 1.0).asin().to_degrees();
+        let x = (az.rem_euclid(360.0) / 360.0 * self.n_az as f32).min(self.n_az as f32 - 1e-3);
+        let y = ((el - self.el0) / self.d_el).clamp(0.0, (self.n_el - 1) as f32 - 1e-3);
+        let (a0, e0) = (x as usize, y as usize);
+        let (tx, ty) = (x.fract(), y.fract());
+        let a1 = (a0 + 1) % self.n_az;
+        let idx = [e0 * self.n_az + a0, e0 * self.n_az + a1, (e0 + 1) * self.n_az + a0, (e0 + 1) * self.n_az + a1];
+        let w = [(1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty];
+
+        let mut tau = [0.0f32; 2];
+        for (i, w) in idx.iter().zip(w) {
+            tau[0] += w * self.delay[i * 2];
+            tau[1] += w * self.delay[i * 2 + 1];
+        }
+        let (mid, half) = (0.5 * (tau[0] + tau[1]), 0.5 * (tau[0] - tau[1]) * itd_scale);
+        let tau = [mid + half, mid - half];
+
+        for e in 0..2 {
+            let s: [&[Complex32]; 4] = std::array::from_fn(|n| &self.spectra[(idx[n] * 2 + e) * self.bins..][..self.bins]);
+            // Interpolating the aligned spectra loses a little level where phases differ. The loss is made
+            // up for, but only its broad trend: correcting bin by bin would ring for longer than the filter.
+            let blend = |k: usize| s[0][k] * w[0] + s[1][k] * w[1] + s[2][k] * w[2] + s[3][k] * w[3];
+            let loss = &mut [1.0f32; MAX_BINS][..self.bins];
+            for (k, r) in loss.iter_mut().enumerate() {
+                let level: f32 = (0..4).map(|n| s[n][k].norm_sqr().sqrt() * w[n]).sum();
+                *r = (level / (blend(k).norm_sqr().sqrt() + 1e-12)).min(MAX_MAKE_UP);
+            }
+            let step = -2.0 * PI * self.fs / ((self.bins - 1) * 2) as f32 * tau[e];
+            let turn = Complex32::from_polar(1.0, step);
+            let mut rot = Complex32::new(1.0, 0.0);
+            for (k, o) in out[e][..self.bins].iter_mut().enumerate() {
+                let (mut sum, mut weight) = (0.0, 0.0);
+                for (j, g) in SMOOTH.iter().enumerate() {
+                    for n in [k.checked_sub(j), (j > 0).then_some(k + j)].into_iter().flatten() {
+                        if let Some(r) = loss.get(n) {
+                            sum += g * r;
+                            weight += g;
+                        }
+                    }
+                }
+                *o = blend(k) * rot * (sum / weight * shape[e][k]);
+                rot *= turn;
+            }
+            out[e][0].im = 0.0;
+            out[e][self.bins - 1].im = 0.0;
+        }
+    }
+}
+
+/// Phase of the minimum-phase filter with a given log magnitude, via the real cepstrum.
+struct MinPhase {
+    fwd: std::sync::Arc<dyn realfft::RealToComplex<f32>>,
+    inv: std::sync::Arc<dyn realfft::ComplexToReal<f32>>,
+    spec: Vec<Complex32>,
+    cep: Vec<f32>,
+}
+
+impl MinPhase {
+    fn new(p: &mut RealFftPlanner<f32>) -> Self {
+        let (fwd, inv) = (p.plan_fft_forward(NC), p.plan_fft_inverse(NC));
+        Self { spec: fwd.make_output_vec(), cep: fwd.make_input_vec(), fwd, inv }
+    }
+
+    fn compute(&mut self, ln_mag: &[f32], phase: &mut [f32]) {
+        const UP: usize = NC / N;
+        for (k, s) in self.spec.iter_mut().enumerate() {
+            let (i, t) = (k / UP, (k % UP) as f32 / UP as f32);
+            *s = Complex32::new(ln_mag[i] * (1.0 - t) + ln_mag[(i + 1).min(BINS - 1)] * t, 0.0);
+        }
+        self.inv.process(&mut self.spec, &mut self.cep).unwrap();
+        let s = 1.0 / NC as f32;
+        self.cep[0] *= s;
+        self.cep[1..NC / 2].iter_mut().for_each(|c| *c *= 2.0 * s);
+        self.cep[NC / 2] *= s;
+        self.cep[NC / 2 + 1..].fill(0.0);
+        self.fwd.process(&mut self.cep, &mut self.spec).unwrap();
+        for (k, p) in phase.iter_mut().enumerate() {
+            *p = self.spec[k * UP].im;
+        }
+    }
+}

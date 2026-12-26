@@ -1,4 +1,4 @@
-workspace = { members = ["xtask", "ui"] }
+workspace = { members = ["xtask", "ui", "engine"] }
 
 [package]
 name = "ase-project"
@@ -15,6 +15,7 @@ dsp = []
 crate-type = ["cdylib"]
 
 [dependencies]
+spatializer-engine = { path = "engine" }
 nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", features = ["assert_process_allocs"] }
 hrtf = "0.8.1"
 sofar = "0.3"
@@ -31,4 +32,8 @@ realfft = "3.3.0"
 [[example]]
 name = "renderer"
 
-
+# The signal processing is far too slow without optimisation, even for a debug build of the plugin.
+[profile.dev.package.spatializer-engine]
+opt-level = 3
+[profile.dev.package."*"]
+opt-level = 2

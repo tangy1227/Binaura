@@ -4,7 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A real-time **binaural spatializer audio plugin** written in Rust using the [nih-plug](https://github.com/robbert-vdh/nih-plug) framework. It takes stereo audio, downmixes to mono, and re-spatializes it to a 3D position by convolving with head-related impulse responses (HRIRs) read from a SOFA dataset. Builds as a **VST3 + CLAP** plugin. Originally a Georgia Tech "Audio Software Engineering" (ASE) course group project.
+A real-time **binaural spatializer audio plugin** written in Rust using the [nih-plug](https://github.com/robbert-vdh/nih-plug) framework. It places a mono or stereo input at a 3D position around the listener's head, inside a simulated room, for headphones. Builds as a **VST3 + CLAP** plugin. Originally a Georgia Tech "Audio Software Engineering" (ASE) course group project.
+
+`SPATIALIZER.md` explains the algorithm, the measurements behind it and its limits. `AUDIT.md` describes the original version, which no longer exists in the code.
 
 ## Branches (important)
 
@@ -13,54 +15,50 @@ A real-time **binaural spatializer audio plugin** written in Rust using the [nih
 
 ## Build / run / test
 
-**Prerequisites:** just a Rust toolchain (edition 2021; MSRV 1.80, inherited from nih-plug). **No C toolchain is needed** — `sofar` 0.3 is a pure-Rust SOFA reader. (Older `sofar` 0.1.x wrapped the C `libmysofa` via `libmysofa-sys` and required CMake + pkg-config; the 0.3 rewrite dropped that. So if a CMake error ever appears here, check that `sofar` hasn't been pinned back to 0.1.x in `Cargo.toml`.)
+**Prerequisites:** just a Rust toolchain (edition 2021, a recent stable: `sofar` 0.3 needs let-chains). **No C toolchain is needed.** (If a CMake error ever appears, check that `sofar` hasn't been pinned back to 0.1.x, which wrapped the C `libmysofa`.)
 
 ```shell
 # Bundle the VST3 + CLAP plugin (uses nih-plug's xtask; alias defined in .cargo/config.toml)
 cargo xtask bundle ase-project --release      # output under target/bundled/
 
-# Type-check / build the cdylib without bundling
-cargo check
-cargo build --release
+cargo test -p spatializer-engine              # physics, cues, real-time safety (a few seconds)
+cargo test --lib                              # plugin parameters and migration of old sessions
+cargo test -p spatializer-engine rooms_decay  # a single test by name
 
-# Run the standalone rotating-source demo (reads a MONO f32 wav + a SOFA file)
-cargo run --release --example renderer -- audio/Melody_mono.wav SOFA-data/HRIR_FULL2DEG.sofa
-
-# Tests (see "dead code" note below — tests currently live in an un-compiled module)
-cargo test
-cargo test test_audio        # run a single test by name
+# Render a file offline through the engine; all options are listed at the top of the example
+cargo run --release -p spatializer-engine --example render -- audio/Melody_mono.wav out.wav az=0..360 room=studio
 ```
 
-Note: `cargo run` with no example does **not** work on `main` — the crate is `crate-type = ["cdylib"]` with no binary target. First build pulls `nih_plug`/`nih_plug_xtask` from git, so it is slow. Rust edition 2021.
+Note: `cargo run` without an example does **not** work on `main`: the crate is a `cdylib` without a binary. The first build pulls `nih_plug` from git, so it is slow. The engine is always compiled with optimisation, even in debug builds (see the profile overrides in `Cargo.toml`).
 
 The `sofa_read.py` helper (`pip install sofar`) just inspects a SOFA file's IR/position array shapes; it is not part of the build.
 
 ## Architecture
 
-The signal flow, per audio block, lives entirely in `Spatializer::process` in `src/lib.rs`:
+Workspace members: the plugin (root), `engine/` (all signal processing, no plugin dependencies), `ui/` (egui widgets, not yet connected to the plugin) and `xtask/`.
 
-1. **Downmix** the stereo input buffer to mono (average of the two channels).
-2. **Map parameters to a source position.** The three angle params (`frontback`, `leftright`, `updown`, each −180..180°) are converted to a normalized `x/y/z` in roughly [−1, 1] (with a tiny offset, because no IR exists exactly at the origin).
-3. **Extract the HRIR** for that position from the loaded `Sofar` dataset into a `Filter` (left+right impulse responses).
-4. **Convolve.** The filter is handed to a `sofar::render::Renderer` (partitioned FFT convolution), which turns the mono signal into left/right output.
-5. **Apply gain** (smoothed) and write back into the buffer in place.
+**Plugin (`src/`)** is a thin wrapper. `params.rs` declares the parameters and converts them to engine settings. `lib.rs` feeds audio to the engine, rebuilds the HRTF filters in a background task when *Ears*, *Cue Contrast* or *Ear Size* change, and translates sessions saved by the original version (`filter_state`). Parameter `#[id]` strings are stored in sessions: never change them.
 
-Key pieces:
-- **HRIR data:** `SOFA-data/HRIR_FULL2DEG.sofa` — Neumann KU100 spherical far-field set, 2° azimuth/elevation resolution, 128-sample IRs, fixed 3.25 m radius. Read via the `sofar` crate (`OpenOptions`/`Sofar`/`Filter`/`Renderer`).
-- **Plugin surface:** `src/lib.rs` implements `Plugin` + `ClapPlugin` + `Vst3Plugin` and exports via `nih_export_clap!`/`nih_export_vst3!`. Parameters are declared on `SpatializerParams` (`#[derive(Params)]`) with stable `#[id = "..."]` strings — renaming fields is fine, changing IDs breaks host automation/preset compatibility.
-- **`src/lib.rs` is the ONLY file compiled into the library.** It declares no `mod`s.
+**Engine (`engine/src/`)**, in signal order:
+1. `engine.rs`: smooths the controls, works out where each arrival comes from (direct sound, 24 reflections, 16 directions of reverberation; per input channel) and convolves them all in one overlap-save loop with a fixed hop (64 samples at 48 kHz) that is independent of the host's block size.
+2. `delay.rs`: delay lines with fractional reads. `room.rs`: image sources, wall losses, source directivity. `late.rs`: feedback delay network.
+3. `hrtf.rs`: builds the filter set from the embedded `assets/hrtf.bin` (about 0.1 s, never on the audio thread) and interpolates it per direction (allocation-free). `nearfield.rs`: level changes for close sources.
+
+Conventions: azimuth is positive to the **left**, x front, y left, z up; angles in degrees at the interface.
+
+**HRIR data:** `engine/assets/hrtf.bin` is generated by `tools/build_hrtf_asset.py` from the KU100 set in `SOFA-data/` and the HUTUBS database (not in the repository). Licences: `engine/assets/README.md`. `SOFA-data/` itself is only used by the tests, the tool and the old examples, not by the plugin.
+
+Rules that the tests enforce: no allocation in `Engine::process`, output independent of block size, non-finite input treated as silence.
 
 ### Dead / experimental code (not compiled)
 
-These files are **not** referenced by any `mod` declaration, so they are excluded from the build. Treat them as reference material, and know that editing them changes nothing until they are wired in:
+These files are **not** referenced by any `mod` declaration, so they are excluded from the build. They belong to the original version:
 - `src/lib_ola.rs` — an alternative `process()` that does manual STFT overlap-add FFT convolution (`realfft` + nih-plug's `StftHelper`) instead of sofar's `Renderer`.
-- `src/spatializer_efx.rs` — a `SpatializerEfx` helper struct plus the only `#[test]`s in the project (they render `audio/Melody_mono.wav` to an `output.wav`). Because the file is not in the module tree, `cargo test` currently does not run them; wire it up with `mod spatializer_efx;` (or move the tests) to actually exercise them.
+- `src/spatializer_efx.rs` — a `SpatializerEfx` helper struct plus a few old `#[test]`s (they render `audio/Melody_mono.wav` to an `output.wav`).
 
 ## Known issues / gotchas (read before changing DSP code)
 
-- **SOFA path is resolved at build time.** `src/lib.rs` locates the dataset via the `SOFA_PATH` constant — `concat!(env!("CARGO_MANIFEST_DIR"), "/SOFA-data/HRIR_FULL2DEG.sofa")` — so it loads from any working directory (including inside a DAW) on the machine that built it. **Distribution caveat:** this bakes in the build-time repo path, so a compiled `.vst3`/`.clap` copied to a machine without this checkout will `unwrap`-panic on load. For real distribution, bundle the SOFA into the plugin package or make the path a user setting. (`lib_ola.rs`/`spatializer_efx.rs` use the same pattern.)
-- **Sample rate** now comes from the host: `initialize()` reads `buffer_config.sample_rate` and applies it to both the SOFA load (sofar resamples the HRIRs) and the `Renderer`, replacing the old mismatched 48 kHz / 44.1 kHz hardcodes.
-- **`.unwrap()` on file I/O in real-time paths.** SOFA loading and block processing unwrap liberally; a bad path or unexpected format aborts the host.
-- **Per-block allocation in `process()`.** `Filter::new`, the mono `Vec`, and the `left`/`right` `Vec`s are allocated every block on the audio thread (note `assert_process_allocs` is enabled in `Cargo.toml`, so this can trip in debug).
+- **Filters must stay short.** A filter's response, including anything before its onset, must fit in three quarters of the FFT. What does not fit wraps around and is heard as distortion that depends on the position within the hop. This is why room colour is a recursive `Shelf` and why the interpolation make-up gain is smoothed over frequency.
+- **`clap-validator` reports five failures caused by nih-plug** (saved-state handling, and mono-in/stereo-out declared as an in-place pair). Anything beyond those is ours.
 - **Placeholder metadata:** `URL` is a rickroll and `EMAIL`/`VENDOR` are stubs in the `Plugin` impl.
-- The `hrtf` and `dsp`-feature entries in `Cargo.toml` are declared but unused on `main` (the pipeline uses `sofar`).
+- Several entries in the root `Cargo.toml` (`hrtf`, `cpal`, `criterion`, `rand`, `ringbuf`, ...) are unused; `sofar` is only used by the examples.

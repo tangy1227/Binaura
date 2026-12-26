@@ -1,0 +1,13 @@
+[package]
+name = "spatializer-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Binaural rendering engine: HRTF synthesis, near field, room reflections and late reverberation."
+publish = false
+
+[dependencies]
+realfft = "3.3"
+
+[dev-dependencies]
+hound = "3.5"
+sofar = "0.3"
