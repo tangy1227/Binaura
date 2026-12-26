@@ -4,23 +4,24 @@ Written 2026-12-25 for the engine in `engine/`. All figures were measured on the
 unless marked as a model prediction. **Nobody has done a listening test yet.** The files in `renders/`
 are there for that.
 
-## Before and after
+## Compared with earlier versions
 
-"Original" is v0.1.0 (commit `7ffdfce`). The comparison does not cover v0.2.0 (`fdcd331`), which already had
-stereo sources, crossfaded filters and support for any block size.
+| | v0.1.0 (`7ffdfce`) | v0.2.0 (`fdcd331`) | Now |
+|---|---|---|---|
+| `clap-validator` crashes when the host changes block size, automates a parameter or moves the transport | 4 tests | none | none |
+| Noise added while a source circles once per second, 2 kHz tone (mean / worst 5 ms) | −33 / −24 dB | −37 / −27 dB | −62 / −53 dB |
+| Same, 6 kHz tone | −26 / −15 dB | −30 / −20 dB | −70 / −57 dB |
+| Average spectral difference from a listener's own ears (30 ARI / 20 SS2 people) | 3.57 / 4.23 dB | 3.56 / 4.22 dB | 3.10 / 3.48 dB, closer for all 50 |
+| Front/back and up/down confusions, *model prediction* (own ears: 11 %) | 34.9 / 35.7 % | 35.0 / 35.5 % | 31.4 / 30.0 % |
+| Default direction | 44° left, 36° up | straight ahead | straight ahead |
+| Stereo input | mixed to mono | two sources | two sources |
+| Distance, near field, room | none | none | yes |
+| Data loading | 19.7 MB file, read twice, about 640 ms each | the same file, read once | built in, about 0.1 s |
+| CPU, share of one core | 0.06 % (mono, Apple M2) | 0.15 % (stereo, Apple M6) | 0.1 % without room, 2 % with, 4 % when everything moves (stereo, Apple M6) |
+| Latency at 48 kHz | 0 reported | 64 samples | 92 samples (1.9 ms) |
 
-| | Original plugin | Now |
-|---|---|---|
-| Host changes block size, automates a parameter, moves the transport | crashes (4 tests of `clap-validator`) | passes |
-| Noise added while a source circles once per second, 2 kHz tone (mean / worst 5 ms) | −33 / −24 dB | −62 / −53 dB |
-| Same, 6 kHz tone | −26 / −15 dB | −70 / −57 dB |
-| Average spectral difference from a listener's own ears (30 ARI / 20 SS2 people) | 3.57 / 4.23 dB | 3.10 / 3.48 dB, closer for all 50 |
-| Front/back and up/down confusions, *model prediction* (own ears: 11 %) | 34.9 / 35.7 % | 31.4 / 30.0 % |
-| Default direction | 44° left, 36° up | straight ahead |
-| Distance, near field, room, stereo input | none | yes |
-| Data loading | 19.7 MB file, read twice, about 640 ms each | built in, about 0.1 s |
-| CPU, share of one core | 0.06 % (mono, no room, Apple M2) | 0.1 % without room, 1.8 % with, 4 % when everything moves (stereo, Apple M6) |
-| Latency at 48 kHz | 0 reported | 92 samples (1.9 ms), reported to the host |
+For the noise figures the position changes once per block of 512 samples. When the host automates it every 64
+samples, v0.2.0 reaches −51 / −38 dB at 2 kHz and −44 / −31 dB at 6 kHz.
 
 ## Can the HRTF quality be improved?
 
@@ -60,6 +61,8 @@ The rooms were tuned against recordings made with the same dummy head in three r
 
 ## Controls worth knowing
 
+The plugin window sets direction, stereo width and gain. The other controls are in the host's parameter list for now.
+
 - **Cue Contrast**: raise it if sources seem to come from behind or inside your head; lower it if the
   sound is coloured.
 - **Ear Size**: the best value differs from person to person. Automate Elevation on something bright, such
@@ -78,14 +81,14 @@ The rooms were tuned against recordings made with the same dummy head in three r
 - Headphones are not corrected. Use diffuse-field-equalised ones or a correction plugin after this one.
 - The hall was not checked against a real hall.
 - `clap-validator` 0.4.1 still reports five failures that come from nih-plug: four about loading saved
-  state, which the original plugin has as well, and one because nih-plug declares mono-in/stereo-out ports
+  state, which the earlier versions have as well, and one because nih-plug declares mono-in/stereo-out ports
   as an in-place pair.
 
 ## Working on it
 
 ```shell
 cargo test -p spatializer-engine     # physics, cues and real-time safety, a few seconds
-cargo test --lib                     # parameters and old sessions
+cargo test --lib                     # parameters and sessions saved by earlier versions
 cargo run --release -p spatializer-engine --example render -- audio/Melody_mono.wav out.wav az=0..360 room=studio
 ```
 

@@ -3,7 +3,7 @@
 > **Status 2026-12-25:** A1–A7 and A9–A11 are done, in a different form than sketched here (see
 > `SPATIALIZER.md`); from A7, loading the user's own SOFA file is not. From A8, tests are done, metadata and
 > dependencies are not. From A12, the head rotation exists as parameters but no tracker drives it. A13 (GUI)
-> is open.
+> has a first window since v0.2.0 (direction, width, gain, level meter); distance, room and SOFA picker are open.
 
 Date: 2026-09-12. Reads with AUDIT.md (findings F1–F15) and RESEARCH.md. Nothing below has been
 implemented; this is the order I would do it in, with what each change breaks, how to prove it

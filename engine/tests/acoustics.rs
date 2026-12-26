@@ -159,20 +159,55 @@ fn reverberation_is_dense_early_and_different_at_the_two_ears() {
     }
 }
 
+/// Energy far away from a 1 kHz tone, relative to the tone, dB. Clicks and zipper noise end up there.
+fn clicks(tone: &[f32]) -> f32 {
+    let n = tone.len() as f32;
+    let hann: Vec<f32> = tone.iter().enumerate().map(|(i, v)| v * (PI * i as f32 / n).sin().powi(4)).collect();
+    level(&hann, FS, 2500.0, 14_000.0) - level(&hann, FS, 960.0, 1040.0)
+}
+
+/// Play a 1 kHz tone (2 s) while the azimuth follows `path`, a function of time in samples.
+fn tone_along(kind: RoomKind, path: impl Fn(usize) -> f32) -> [Vec<f32>; 2] {
+    let x: Vec<f32> = (0..96_000).map(|i| 0.5 * (TAU * 1000.0 * i as f32 / FS).sin()).collect();
+    let mut e = engine(FS, 1);
+    let mut out = [vec![0.0; x.len()], vec![0.0; x.len()]];
+    let [l, r] = &mut out;
+    for (i, ((x, l), r)) in x.chunks(256).zip(l.chunks_mut(256)).zip(r.chunks_mut(256)).enumerate() {
+        e.process(&Settings { azimuth: path(i * 256), room: room(kind), ..Default::default() }, &[x], l, r);
+    }
+    out
+}
+
 #[test]
 fn moving_sources_do_not_click() {
-    let x: Vec<f32> = (0..96_000).map(|i| 0.5 * (TAU * 1000.0 * i as f32 / FS).sin()).collect();
     for kind in [RoomKind::Off, RoomKind::Studio] {
-        let mut e = engine(FS, 1);
-        let (mut l, mut r) = (vec![0.0; x.len()], vec![0.0; x.len()]);
-        for (i, ((x, l), r)) in x.chunks(256).zip(l.chunks_mut(256)).zip(r.chunks_mut(256)).enumerate() {
-            // One turn per second.
-            let azimuth = (i as f32 * 256.0 / FS * 360.0 + 180.0).rem_euclid(360.0) - 180.0;
-            e.process(&Settings { azimuth, room: room(kind), ..Default::default() }, &[x], l, r);
+        // One turn per second.
+        let out = tone_along(kind, |t| (t as f32 / FS * 360.0 + 180.0).rem_euclid(360.0) - 180.0);
+        let noise = clicks(&out[0][24_000..89_536]);
+        assert!(noise < -80.0, "{kind:?}: {noise} dB");
+    }
+}
+
+#[test]
+fn a_sudden_jump_does_not_click() {
+    const JUMP: usize = 48_128;
+    for kind in [RoomKind::Off, RoomKind::Studio] {
+        let out = tone_along(kind, |t| if t < JUMP { 0.0 } else { 90.0 });
+        for ear in &out {
+            // A hard switch between the two positions reads -55 to -62 dB.
+            let noise = clicks(&ear[JUMP - 3072..JUMP + 5120]);
+            assert!(noise < -75.0, "{kind:?}: {noise} dB");
         }
-        let hann: Vec<f32> = l[24_000..89_536].iter().enumerate().map(|(i, v)| v * (PI * i as f32 / 65_536.0).sin().powi(4)).collect();
-        let clicks = level(&hann, FS, 2500.0, 14_000.0) - level(&hann, FS, 960.0, 1040.0);
-        assert!(clicks < -80.0, "{kind:?}: {clicks} dB");
+        if kind == RoomKind::Off {
+            // Nor may the signal rise faster than the tone does at either end. (Not in a room: there the
+            // tone is louder at some of the positions in between.)
+            let step = |x: &[f32]| x.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+            for ear in &out {
+                let steady = step(&ear[JUMP - 9600..JUMP]).max(step(&ear[JUMP + 9600..]));
+                let excess = 20.0 * (step(&ear[JUMP..JUMP + 9600]) / steady).log10();
+                assert!(excess < 0.5, "{excess} dB above the steady tone");
+            }
+        }
     }
 }
 

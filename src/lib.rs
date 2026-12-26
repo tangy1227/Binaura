@@ -1,7 +1,12 @@
-//! VST3/CLAP plugin around [`spatializer_engine`]. All signal processing lives in that crate.
+//! VST3/CLAP plugin around [`spatializer_engine`]. All signal processing lives in that crate, the window in
+//! [`editor`].
 
+mod editor;
+#[cfg(all(test, windows))]
+mod editor_smoke;
 mod params;
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use nih_plug::prelude::*;
@@ -9,10 +14,18 @@ use nih_plug::wrapper::state::ParamValue;
 use parking_lot::Mutex;
 use spatializer_engine::{Engine, HrtfOptions, HrtfSet};
 
+use editor::EditorShared;
 use params::SpatializerParams;
 
 /// Samples handed to the engine at a time; host blocks may have any length.
 const CHUNK: usize = 256;
+
+/// Time for the editor's peak meter to fall by 12 dB after the signal stops.
+const PEAK_METER_DECAY_MS: f64 = 150.0;
+
+/// How much louder this engine is than versions 0.1 and 0.2 at 1 m without a room: 2.2 dB on average over
+/// four signals and eight directions.
+const LOUDER_THAN_BEFORE: f32 = 1.288;
 
 struct Spatializer {
     params: Arc<SpatializerParams>,
@@ -23,6 +36,10 @@ struct Spatializer {
     /// A background task is computing new filters.
     building: bool,
     exchange: Arc<Mutex<Exchange>>,
+    /// Output peak for the editor's meter, linear gain.
+    peak_meter: Arc<AtomicF32>,
+    peak_meter_decay_weight: f32,
+    editor: Arc<EditorShared>,
 }
 
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -57,6 +74,9 @@ impl Default for Spatializer {
             loaded: HrtfKey::default(),
             building: false,
             exchange: Arc::default(),
+            peak_meter: Arc::new(AtomicF32::new(0.0)),
+            peak_meter_decay_weight: 1.0,
+            editor: Arc::default(),
         }
     }
 }
@@ -107,20 +127,31 @@ impl Plugin for Spatializer {
         self.params.clone()
     }
 
-    /// The first version stored Cartesian coordinates (labelled as degrees) and had no room. Translate
-    /// its sessions so that sources stay where they were heard.
+    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
+        editor::create(self.params.clone(), self.peak_meter.clone(), self.editor.clone())
+    }
+
+    /// Versions 0.1 and 0.2 had no distance and no room, and 0.1 stored Cartesian coordinates (labelled as
+    /// degrees). Translate their sessions so that sources stay where they were and as loud as they were.
     fn filter_state(state: &mut PluginState) {
         let mut old = |id: &str| match state.params.remove(id) {
             Some(ParamValue::F32(v)) => Some(v / -180.0 + 0.001),
             _ => None,
         };
         if let (Some(x), Some(y), Some(z)) = (old("FrontBack"), old("LeftRight"), old("UpDown")) {
-            let mut set = |id: &str, value| state.params.insert(id.to_owned(), value);
-            set("azimuth", ParamValue::F32(y.atan2(x).to_degrees()));
-            set("elevation", ParamValue::F32(z.atan2(x.hypot(y)).to_degrees()));
-            set("distance", ParamValue::F32(1.0));
-            set("width", ParamValue::F32(0.0));
-            set("room", ParamValue::String("off".to_owned()));
+            let mut set = |id: &str, value| state.params.insert(id.to_owned(), ParamValue::F32(value));
+            set("azimuth", y.atan2(x).to_degrees());
+            set("elevation", z.atan2(x.hypot(y)).to_degrees());
+            set("width", 0.0);
+        }
+        // Every later version stores the room.
+        if !state.params.contains_key("azimuth") || state.params.contains_key("room") {
+            return;
+        }
+        state.params.insert("distance".to_owned(), ParamValue::F32(1.0));
+        state.params.insert("room".to_owned(), ParamValue::String("off".to_owned()));
+        if let Some(ParamValue::F32(gain)) = state.params.get_mut("gain") {
+            *gain /= LOUDER_THAN_BEFORE;
         }
     }
 
@@ -144,6 +175,9 @@ impl Plugin for Spatializer {
         if let Some(engine) = &self.engine {
             context.set_latency_samples(engine.latency() as u32);
         }
+        self.editor.set_mono_input(channels == 1);
+        self.peak_meter_decay_weight =
+            0.25f64.powf((config.sample_rate as f64 * PEAK_METER_DECAY_MS / 1000.0).recip()) as f32;
         true
     }
 
@@ -192,6 +226,9 @@ impl Plugin for Spatializer {
         let [left, right] = buffer.as_slice() else {
             return ProcessStatus::Error("expected a stereo output");
         };
+        let editor_open = self.editor.is_open();
+        let previous_peak = self.peak_meter.load(Ordering::Relaxed);
+        let mut peak = previous_peak;
         for (left, right) in left.chunks_mut(CHUNK).zip(right.chunks_mut(CHUNK)) {
             let n = left.len();
             self.input[0][..n].copy_from_slice(left);
@@ -202,6 +239,21 @@ impl Plugin for Spatializer {
                 let gain = self.params.gain.smoothed.next();
                 *l *= gain;
                 *r *= gain;
+                if editor_open {
+                    let amplitude = l.abs().max(r.abs());
+                    peak = if amplitude > peak {
+                        amplitude
+                    } else {
+                        peak * self.peak_meter_decay_weight + amplitude * (1.0 - self.peak_meter_decay_weight)
+                    };
+                }
+            }
+        }
+        if editor_open {
+            self.peak_meter.store(peak, Ordering::Relaxed);
+            // Only wake the window while the meter is visibly moving (-80 dBFS floor).
+            if peak > 1e-4 || previous_peak > 1e-4 {
+                self.editor.request_repaint();
             }
         }
         ProcessStatus::Tail(engine.tail() as u32)
@@ -233,7 +285,19 @@ nih_export_vst3!(Spatializer);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::params::{azimuth_to_text, text_to_azimuth};
+    use crate::params::{parse_azimuth, parse_elevation};
+    use spatializer_ui::{format_azimuth, format_elevation};
+
+    fn number(state: &PluginState, id: &str) -> f32 {
+        match state.params[id] {
+            ParamValue::F32(v) => v,
+            _ => panic!("{id} should be a number"),
+        }
+    }
+
+    fn room_is_off(state: &PluginState) -> bool {
+        matches!(&state.params["room"], ParamValue::String(id) if id == "off")
+    }
 
     #[test]
     fn defaults_match_the_engine() {
@@ -243,7 +307,7 @@ mod tests {
     }
 
     #[test]
-    fn old_sessions_keep_their_direction() {
+    fn sessions_from_0_1_keep_their_direction() {
         let load = |fb: f32, lr: f32, ud: f32| {
             let params = [("FrontBack", fb), ("LeftRight", lr), ("UpDown", ud), ("gain", 0.5)];
             let mut state = PluginState {
@@ -252,13 +316,10 @@ mod tests {
                 fields: Default::default(),
             };
             Spatializer::filter_state(&mut state);
-            assert!(!state.params.contains_key("LeftRight"));
-            let get = |id: &str| match state.params[id] {
-                ParamValue::F32(v) => v,
-                _ => panic!("{id} should be a number"),
-            };
-            assert_eq!(get("gain"), 0.5);
-            (get("azimuth"), get("elevation"))
+            assert!(!state.params.contains_key("LeftRight") && room_is_off(&state));
+            assert_eq!(number(&state, "gain"), 0.5 / LOUDER_THAN_BEFORE);
+            assert_eq!((number(&state, "distance"), number(&state, "width")), (1.0, 0.0));
+            (number(&state, "azimuth"), number(&state, "elevation"))
         };
         // The old code negated each value and used it as a coordinate: x front, y left, z up.
         let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 0.5 && (a.1 - b.1).abs() < 0.5;
@@ -269,23 +330,50 @@ mod tests {
     }
 
     #[test]
-    fn new_sessions_are_left_alone() {
-        let params = [("azimuth".to_owned(), ParamValue::F32(12.0))];
-        let mut state = PluginState { version: String::new(), params: params.into(), fields: Default::default() };
+    fn sessions_from_0_2_stay_dry_and_as_loud_as_they_were() {
+        let params = [("azimuth", 30.0), ("elevation", -10.0), ("width", 90.0), ("gain", 2.0)];
+        let mut state = PluginState {
+            version: "0.2.0".into(),
+            params: params.map(|(id, v)| (id.to_owned(), ParamValue::F32(v))).into(),
+            fields: Default::default(),
+        };
         Spatializer::filter_state(&mut state);
-        assert_eq!(state.params.len(), 1);
+        assert!(room_is_off(&state));
+        let now = ["azimuth", "elevation", "width", "distance", "gain"].map(|id| number(&state, id));
+        assert_eq!(now, [30.0, -10.0, 90.0, 1.0, 2.0 / LOUDER_THAN_BEFORE]);
     }
 
     #[test]
-    fn azimuth_reads_as_left_and_right() {
-        assert_eq!(azimuth_to_text(30.0), "30.0° L");
-        assert_eq!(azimuth_to_text(-45.5), "45.5° R");
-        assert_eq!(azimuth_to_text(0.0), "0.0°");
-        for v in [-120.0, -45.5, 0.0, 30.0, 180.0] {
-            assert_eq!(text_to_azimuth(&azimuth_to_text(v)), Some(v));
+    fn new_sessions_are_left_alone() {
+        let new = [
+            ("azimuth".to_owned(), ParamValue::F32(12.0)),
+            ("room".to_owned(), ParamValue::String("hall".to_owned())),
+            ("gain".to_owned(), ParamValue::F32(1.0)),
+        ];
+        for params in [new.into(), Default::default()] {
+            let mut state = PluginState { version: String::new(), params, fields: Default::default() };
+            let before = state.params.len();
+            Spatializer::filter_state(&mut state);
+            assert_eq!(state.params.len(), before);
+            assert!(before == 0 || (number(&state, "gain") == 1.0 && !room_is_off(&state)));
         }
-        assert_eq!(text_to_azimuth("20 r"), Some(-20.0));
-        assert_eq!(text_to_azimuth("-20"), Some(-20.0));
-        assert_eq!(text_to_azimuth("left"), None);
+    }
+
+    #[test]
+    fn azimuth_strings_round_trip() {
+        for v in [-180.0f32, -90.0, -30.0, 0.0, 30.0, 90.0, 180.0] {
+            let parsed = parse_azimuth(&format_azimuth(v)).unwrap();
+            assert!((parsed - v).abs() < 1e-3 || (v.abs() == 180.0 && parsed == 180.0), "{v} -> {parsed}");
+        }
+        assert_eq!(parse_azimuth("-45"), Some(-45.0));
+        assert_eq!(parse_azimuth("45 r"), Some(-45.0));
+        assert_eq!(parse_azimuth("left"), None);
+    }
+
+    #[test]
+    fn elevation_strings_round_trip() {
+        for v in [-90.0f32, -10.0, 0.0, 10.0, 90.0] {
+            assert_eq!(parse_elevation(&format_elevation(v)), Some(v));
+        }
     }
 }

@@ -2,8 +2,11 @@
 //!
 //! The `#[id]` strings are stored in sessions and automation: rename fields freely, never the IDs.
 
+use std::sync::Arc;
+
 use nih_plug::prelude::*;
 use spatializer_engine::{HrtfOptions, RoomConfig, RoomKind, Settings};
+use spatializer_ui::{format_azimuth, format_elevation};
 
 #[derive(Enum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoomChoice {
@@ -103,21 +106,24 @@ fn decibels(name: &str, range: f32) -> FloatParam {
         .with_string_to_value(formatters::s2v_f32_gain_to_db())
 }
 
-/// "30.0° L", so that nobody has to know which way is positive.
-pub fn azimuth_to_text(v: f32) -> String {
-    let side = match (v * 10.0).round() as i32 {
-        0 | 1800 | -1800 => "",
-        t if t > 0 => " L",
-        _ => " R",
+/// Accepts what `format_azimuth` prints ("30° L", "30° R", "0° F", "180° B") as well as plain
+/// signed numbers in the SOFA convention ("30" = left, "-30" = right).
+pub fn parse_azimuth(s: &str) -> Option<f32> {
+    let s = s.trim().to_ascii_uppercase();
+    let (number, sign) = match s.chars().last()? {
+        'L' | 'F' | 'B' => (&s[..s.len() - 1], 1.0),
+        'R' => (&s[..s.len() - 1], -1.0),
+        _ => (s.as_str(), 1.0),
     };
-    format!("{:.1}°{side}", v.abs())
+    parse_degrees(number).map(|v| sign * v)
 }
 
-pub fn text_to_azimuth(s: &str) -> Option<f32> {
-    let s = s.trim().to_ascii_lowercase();
-    let sign = if s.ends_with('r') { -1.0 } else { 1.0 };
-    let number = s.trim_end_matches(|c: char| c.is_alphabetic() || c.is_whitespace() || c == '°');
-    number.trim().parse::<f32>().ok().map(|v| sign * v)
+pub fn parse_elevation(s: &str) -> Option<f32> {
+    parse_degrees(s)
+}
+
+fn parse_degrees(s: &str) -> Option<f32> {
+    s.trim().trim_end_matches('°').trim().replace('\u{2212}', "-").parse().ok()
 }
 
 impl Default for SpatializerParams {
@@ -126,9 +132,11 @@ impl Default for SpatializerParams {
         let ears = HrtfOptions::default();
         Self {
             azimuth: FloatParam::new("Azimuth", 0.0, FloatRange::Linear { min: -180.0, max: 180.0 })
-                .with_value_to_string(std::sync::Arc::new(azimuth_to_text))
-                .with_string_to_value(std::sync::Arc::new(text_to_azimuth)),
-            elevation: angle("Elevation", 90.0),
+                .with_value_to_string(Arc::new(format_azimuth))
+                .with_string_to_value(Arc::new(parse_azimuth)),
+            elevation: FloatParam::new("Elevation", 0.0, FloatRange::Linear { min: -90.0, max: 90.0 })
+                .with_value_to_string(Arc::new(format_elevation))
+                .with_string_to_value(Arc::new(parse_elevation)),
             distance: FloatParam::new(
                 "Distance",
                 engine.distance,
@@ -186,6 +194,12 @@ impl SpatializerParams {
             head_roll: self.head_roll.value(),
             doppler: self.doppler.value(),
         }
+    }
+
+    /// Where the engine puts the left and right channel of a stereo input, for the window's markers.
+    pub fn channel_azimuths(&self) -> [f32; 2] {
+        let (centre, half) = (self.azimuth.value(), 0.5 * self.width.value());
+        [centre + half, centre - half]
     }
 
     /// Settings that need new filters, which are computed in the background.
