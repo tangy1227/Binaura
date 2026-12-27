@@ -1,39 +1,30 @@
-//! Plugin editor: hosts the `spatializer-ui` widgets inside the DAW.
-//!
-//! `nih_plug_egui` (at the pinned nih-plug commit) is built on egui 0.31, while the widget crate
-//! targets egui 0.36, so this module implements nih-plug's [`Editor`] trait directly on top of
-//! egui-baseview 0.7 (egui 0.36). It is the same job `nih_plug_egui::create_egui_editor` does:
-//! open a child window in the host's parent window, draw with egui, and route every parameter
-//! change through [`ParamSetter`] with begin/end gestures so hosts record automation correctly.
+//! Plugin editor: hosts the `spatializer-ui` widgets inside the DAW through `nice-plug-egui`.
 
-use std::any::Any;
-use std::ffi::c_void;
-use std::num::{NonZeroIsize, NonZeroU32};
-use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use egui::{pos2, vec2, Align2, CornerRadius, Margin, Rect, RichText, Sense, Stroke, Ui};
-use egui_baseview::baseview::dpi::{LogicalSize, PhysicalSize, Size};
-use egui_baseview::baseview::{HandlerError, Window};
-use egui_baseview::{EguiWindow, EguiWindowSettings, KeyCapture, RepaintNotifier};
-use nih_plug::prelude::*;
-use raw_window_handle::{
-    AppKitWindowHandle, HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle,
-    XcbWindowHandle,
+use egui::{pos2, vec2, Align2, CornerRadius, Margin, Rect, RichText, Sense, Stroke, Ui, ViewportCommand};
+use nice_plug::context::gui::GuiContext;
+use nice_plug::editor::dpi::LogicalSize;
+use nice_plug::prelude::*;
+use nice_plug_egui::baseview::HandlerError;
+use nice_plug_egui::{
+    create_egui_editor, EguiEditor, EguiEditorState, EguiNiceSettings, KeyCapture, NiceEguiApp, RepaintNotifier,
 };
 use spatializer_ui::position::FINE_SCALE;
 use spatializer_ui::{ElevationStrip, PosParam, PositionHost, PositionPad, SourceView, Tokens};
 
 use crate::SpatializerParams;
 
-/// Editor size in logical pixels. The pad layout is responsive, so this is only the default.
+/// Editor size in logical pixels. The layout is responsive, so this is only the default.
 pub const WIDTH: u32 = 640;
 pub const HEIGHT: u32 = 440;
+/// The smallest size the host may choose.
+const MIN_SIZE: LogicalSize<f32> = LogicalSize::new(480.0, 340.0);
 
 /// State shared between the audio thread and the editor.
 pub struct EditorShared {
-    open: AtomicBool,
+    window: Arc<EguiEditorState>,
     /// The plugin sits on a mono track, so there are no two channels to spread.
     mono_input: AtomicBool,
     repaint: RepaintNotifier,
@@ -41,13 +32,17 @@ pub struct EditorShared {
 
 impl Default for EditorShared {
     fn default() -> Self {
-        Self { open: AtomicBool::new(false), mono_input: AtomicBool::new(false), repaint: RepaintNotifier::new() }
+        Self {
+            window: EguiEditorState::from_size(LogicalSize::new(WIDTH as f64, HEIGHT as f64), 1.0),
+            mono_input: AtomicBool::new(false),
+            repaint: RepaintNotifier::new(),
+        }
     }
 }
 
 impl EditorShared {
     pub fn is_open(&self) -> bool {
-        self.open.load(Ordering::Acquire)
+        self.window.is_open()
     }
 
     pub fn set_mono_input(&self, mono: bool) {
@@ -65,136 +60,63 @@ pub fn create(
     params: Arc<SpatializerParams>,
     peak_meter: Arc<AtomicF32>,
     shared: Arc<EditorShared>,
-) -> Option<Box<dyn Editor>> {
-    Some(Box::new(SpatializerEditor {
-        params,
-        peak_meter,
-        shared,
-        // Hosts on Windows and Linux report their scale through `set_scale_factor()`; until they
-        // do, assume 1.0 like nih_plug_egui. macOS works in logical pixels throughout.
-        scale_factor: AtomicF32::new(1.0),
-    }))
+) -> Option<EguiEditor<SpatializerApp>> {
+    let (window, repaint) = (shared.window.clone(), shared.repaint.clone());
+    let settings = EguiNiceSettings::new()
+        .with_tile("Spatializer")
+        .with_resize_hint(ResizeHint::resizable().with_min_logical_size(MIN_SIZE));
+    let app = SpatializerApp { params, peak_meter, shared, context: None, frame_fix: FrameFix::Done };
+    create_egui_editor(window, repaint, settings, app)
 }
 
-struct SpatializerEditor {
+pub struct SpatializerApp {
     params: Arc<SpatializerParams>,
     peak_meter: Arc<AtomicF32>,
     shared: Arc<EditorShared>,
-    scale_factor: AtomicF32,
+    context: Option<GuiContext>,
+    frame_fix: FrameFix,
 }
 
-impl Editor for SpatializerEditor {
-    fn spawn(&self, parent: ParentWindowHandle, context: Arc<dyn GuiContext>) -> Box<dyn Any + Send> {
-        // The host sizes its frame as `size() * scale factor`, so fill exactly that many pixels.
-        let size: Size = if cfg!(target_os = "macos") {
-            LogicalSize::new(WIDTH as f64, HEIGHT as f64).into()
-        } else {
-            let scale = self.scale_factor.load(Ordering::Relaxed) as f64;
-            PhysicalSize::new((WIDTH as f64 * scale).round() as u32, (HEIGHT as f64 * scale).round() as u32).into()
-        };
-        let settings = EguiWindowSettings::new()
-            .with_title("Spatializer")
-            .with_size(size)
-            .with_resizable(false)
-            .with_parent(Some(&ParentWindow(parent)))
-            .with_repaint_notifier(self.shared.repaint.clone());
-        let app = SpatializerApp {
-            params: self.params.clone(),
-            peak_meter: self.peak_meter.clone(),
-            shared: self.shared.clone(),
-            context,
-        };
+/// Steps of [`SpatializerApp::fix_frame`].
+#[derive(Clone, Copy)]
+enum FrameFix {
+    Grow,
+    Restore(egui::Vec2),
+    Done,
+}
 
-        let window = match EguiWindow::create(settings, app) {
-            Ok(window) => {
-                if let Err(err) = window.show() {
-                    nih_error!("failed to show the editor window: {err}");
-                }
-                Some(window)
+impl SpatializerApp {
+    /// Windows only: the host's frame starts at 100 % whatever the monitor's scale is, and nice-plug 0.4.2
+    /// drops the window's request for the right size because it comes while the window is still opening
+    /// (<https://codeberg.org/RustAudio/nice-plug/pulls/96>). On a scaled monitor part of the window would be
+    /// cut off. Resizing makes the window ask again, and it has to be a real change of size to count.
+    fn fix_frame(&mut self, ctx: &egui::Context) {
+        let size = match self.frame_fix {
+            FrameFix::Grow => {
+                let size = ctx.content_rect().size();
+                self.frame_fix = FrameFix::Restore(size);
+                size + vec2(1.0, 1.0)
             }
-            Err(err) => {
-                nih_error!("failed to create the editor window: {err}");
-                None
+            FrameFix::Restore(size) => {
+                self.frame_fix = FrameFix::Done;
+                size
             }
+            FrameFix::Done => return,
         };
-
-        self.shared.open.store(true, Ordering::Release);
-        self.shared.request_repaint();
-        Box::new(EditorHandle { shared: self.shared.clone(), _window: window })
-    }
-
-    fn size(&self) -> (u32, u32) {
-        (WIDTH, HEIGHT)
-    }
-
-    fn set_scale_factor(&self, factor: f32) -> bool {
-        // The window cannot be rescaled while open (same restriction as nih_plug_egui).
-        if self.shared.is_open() {
-            return false;
-        }
-        self.scale_factor.store(factor, Ordering::Relaxed);
-        true
-    }
-
-    fn param_value_changed(&self, _id: &str, _normalized_value: f32) {
-        self.shared.request_repaint();
-    }
-
-    fn param_modulation_changed(&self, _id: &str, _modulation_offset: f32) {
-        self.shared.request_repaint();
-    }
-
-    fn param_values_changed(&self) {
-        self.shared.request_repaint();
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+        ctx.request_repaint();
     }
 }
 
-/// Dropped by the wrapper when the host closes the editor; dropping the window destroys it.
-struct EditorHandle {
-    shared: Arc<EditorShared>,
-    _window: Option<Window>,
-}
-
-/// The baseview window handle is `!Send` because it wraps raw platform pointers. nih-plug creates
-/// and drops editor handles on the host's GUI thread, the same contract nih_plug_egui relies on.
-unsafe impl Send for EditorHandle {}
-
-impl Drop for EditorHandle {
-    fn drop(&mut self) {
-        self.shared.open.store(false, Ordering::Release);
-    }
-}
-
-/// nih-plug's parent handle speaks raw-window-handle 0.5; baseview 0.3 wants 0.6.
-struct ParentWindow(ParentWindowHandle);
-
-impl HasWindowHandle for ParentWindow {
-    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
-        let raw = match self.0 {
-            ParentWindowHandle::X11Window(window) => {
-                RawWindowHandle::Xcb(XcbWindowHandle::new(NonZeroU32::new(window).ok_or(HandleError::Unavailable)?))
-            }
-            ParentWindowHandle::AppKitNsView(ns_view) => RawWindowHandle::AppKit(AppKitWindowHandle::new(
-                NonNull::new(ns_view as *mut c_void).ok_or(HandleError::Unavailable)?,
-            )),
-            ParentWindowHandle::Win32Hwnd(hwnd) => RawWindowHandle::Win32(Win32WindowHandle::new(
-                NonZeroIsize::new(hwnd as isize).ok_or(HandleError::Unavailable)?,
-            )),
-        };
-        // Safety: the host keeps the parent window alive for as long as the editor is attached.
-        Ok(unsafe { WindowHandle::borrow_raw(raw) })
-    }
-}
-
-struct SpatializerApp {
-    params: Arc<SpatializerParams>,
-    peak_meter: Arc<AtomicF32>,
-    shared: Arc<EditorShared>,
-    context: Arc<dyn GuiContext>,
-}
-
-impl egui_baseview::App for SpatializerApp {
-    fn build(&mut self, egui_ctx: egui::Context, frame: &mut egui_baseview::Frame) -> Result<(), HandlerError> {
+impl NiceEguiApp for SpatializerApp {
+    fn build(
+        &mut self,
+        egui_ctx: egui::Context,
+        context: GuiContext,
+        frame: &mut nice_plug_egui::Frame,
+    ) -> Result<(), HandlerError> {
+        self.context = Some(context);
+        self.frame_fix = if cfg!(windows) { FrameFix::Grow } else { FrameFix::Done };
         let tokens = Tokens::dark();
         tokens.install(&egui_ctx);
         frame.set_clear_color(tokens.palette.bg.into());
@@ -204,8 +126,10 @@ impl egui_baseview::App for SpatializerApp {
         Ok(())
     }
 
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut egui_baseview::Frame) {
-        let setter = ParamSetter::new(self.context.as_ref());
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut nice_plug_egui::Frame) {
+        self.fix_frame(ui.ctx());
+        let Some(context) = &self.context else { return };
+        let setter = context.param_setter();
         let peak = self.peak_meter.load(Ordering::Relaxed);
         let mono = self.shared.mono_input.load(Ordering::Acquire);
         let tokens = Tokens::get(ui.ctx());

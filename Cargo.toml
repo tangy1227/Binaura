@@ -16,7 +16,8 @@ crate-type = ["cdylib"]
 
 [dependencies]
 spatializer-engine = { path = "engine" }
-nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", features = ["assert_process_allocs"] }
+nice-plug = { version = "=0.4.2", features = ["assert_process_allocs"] }
+nice-plug-egui = "=0.5.1"
 hrtf = "0.8.1"
 sofar = "0.3"
 anyhow = "1.0"
@@ -28,11 +29,9 @@ rand = "0.8"
 ringbuf = "0.3"
 parking_lot = "0.12"
 realfft = "3.3.0"
-# Editor: the widget crate plus egui-baseview 0.7, which shares its egui version (0.36).
+# Editor: the widget crate, which shares its egui version (0.36) with nice-plug-egui.
 spatializer-ui = { path = "ui" }
 egui = "0.36"
-egui-baseview = "0.7"
-raw-window-handle = "0.6"
 
 [[example]]
 name = "renderer"

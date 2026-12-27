@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use nih_plug::prelude::*;
+use nice_plug::prelude::*;
 use spatializer_engine::{HrtfOptions, RoomConfig, RoomKind, Settings};
 use spatializer_ui::{format_azimuth, format_elevation};
 

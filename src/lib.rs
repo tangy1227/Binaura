@@ -9,12 +9,13 @@ mod params;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use nih_plug::prelude::*;
-use nih_plug::wrapper::state::ParamValue;
+use nice_plug::plugin::ParamValue;
+use nice_plug::prelude::*;
+use nice_plug_egui::EguiEditor;
 use parking_lot::Mutex;
 use spatializer_engine::{Engine, HrtfOptions, HrtfSet};
 
-use editor::EditorShared;
+use editor::{EditorShared, SpatializerApp};
 use params::SpatializerParams;
 
 /// Samples handed to the engine at a time; host blocks may have any length.
@@ -105,6 +106,7 @@ impl Plugin for Spatializer {
 
     const SAMPLE_ACCURATE_AUTOMATION: bool = true;
 
+    type Editor = EguiEditor<SpatializerApp>;
     type SysExMessage = ();
     type BackgroundTask = Task;
 
@@ -127,7 +129,7 @@ impl Plugin for Spatializer {
         self.params.clone()
     }
 
-    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
+    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
         editor::create(self.params.clone(), self.peak_meter.clone(), self.editor.clone())
     }
 
@@ -155,14 +157,14 @@ impl Plugin for Spatializer {
         }
     }
 
-    fn initialize(
+    fn activate(
         &mut self,
         layout: &AudioIOLayout,
         config: &BufferConfig,
-        context: &mut impl InitContext<Self>,
+        context: &mut impl ActivateContext<Self>,
     ) -> bool {
         if !Engine::RATES.contains(&config.sample_rate) {
-            nih_error!("Unsupported sample rate: {} Hz", config.sample_rate);
+            nice_error!("Unsupported sample rate: {} Hz", config.sample_rate);
             return false;
         }
         let channels = layout.main_input_channels.map_or(2, NonZeroU32::get) as usize;
@@ -279,8 +281,8 @@ impl Vst3Plugin for Spatializer {
         &[Vst3SubCategory::Fx, Vst3SubCategory::Tools];
 }
 
-nih_export_clap!(Spatializer);
-nih_export_vst3!(Spatializer);
+nice_export_clap!(Spatializer);
+nice_export_vst3!(Spatializer);
 
 #[cfg(test)]
 mod tests {

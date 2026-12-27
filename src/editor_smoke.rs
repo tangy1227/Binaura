@@ -9,11 +9,17 @@
 //! ```
 
 use std::mem::{size_of, zeroed};
+use std::num::NonZeroIsize;
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use nih_plug::prelude::*;
+use nice_plug::context::gui::{GuiContext, GuiContextInner};
+use nice_plug::context::PluginApi;
+use nice_plug::editor::{Editor, EditorHandle, ParentWindowHandle};
+use nice_plug::params::internals::ParamPtr;
+use nice_plug::plugin::PluginState;
+use nice_plug::prelude::*;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC,
@@ -44,13 +50,9 @@ impl MockContext {
     }
 }
 
-impl GuiContext for MockContext {
+impl GuiContextInner for MockContext {
     fn plugin_api(&self) -> PluginApi {
         PluginApi::Vst3
-    }
-
-    fn request_resize(&self) -> bool {
-        false
     }
 
     unsafe fn raw_begin_set_parameter(&self, param: ParamPtr) {
@@ -71,6 +73,10 @@ impl GuiContext for MockContext {
 
     fn set_state(&self, _state: PluginState) {
         unimplemented!("the editor never writes plugin state")
+    }
+
+    fn request_restart(&self) {
+        unimplemented!("the editor never restarts the plugin")
     }
 }
 
@@ -128,11 +134,19 @@ fn editor_smoke() {
         let params = Arc::new(SpatializerParams::default());
         let context = Arc::new(MockContext::default());
         let editor = create(params, Arc::new(AtomicF32::new(0.25)), Arc::new(EditorShared::default())).unwrap();
-        assert!(editor.set_scale_factor(scale));
         let (w, h) = ((WIDTH as f32 * scale) as i32, (HEIGHT as f32 * scale) as i32);
         SetWindowPos(parent, null_mut(), 0, 0, w + 40, h + 80, SWP_NOMOVE | SWP_NOZORDER);
 
-        let handle = editor.spawn(ParentWindowHandle::Win32Hwnd(parent), context.clone());
+        let spawned = editor
+            .spawn(
+                Some(ParentWindowHandle::Win32Hwnd(NonZeroIsize::new(parent as isize).unwrap())),
+                false,
+                Some(scale as f64),
+                GuiContext::new(context.clone()),
+                None,
+            )
+            .expect("the editor did not open");
+        spawned.handle.show(&spawned.window).expect("could not show the editor");
         pump(Duration::from_millis(1000));
 
         let child = GetWindow(parent, GW_CHILD);
@@ -157,7 +171,7 @@ fn editor_smoke() {
         PostMessageW(child, WM_LBUTTONUP, 0, point(x, y));
         pump(Duration::from_millis(300));
 
-        drop(handle);
+        drop(spawned);
         pump(Duration::from_millis(50));
         DestroyWindow(parent);
 

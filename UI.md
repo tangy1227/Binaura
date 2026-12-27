@@ -74,6 +74,11 @@ reliance on repaint-per-frame for correctness.
 
 ## 4b. Rust plugin GUI landscape (verified September 2026)
 
+**Update 2026-12-27:** the plugin moved to nice-plug 0.4.2 with nice-plug-egui 0.5.1, as recommended below. The
+case for it is weaker than in September: since 2026-12-18 nice-plug's README says it is looking for a maintainer
+and handles no issues or pull requests until then. It still came out ahead, because nih-plug is not being
+developed either and puts a distributed VST3 under the GPL. The versions are pinned exactly.
+
 ### Framework
 
 | | nih-plug (`robbert-vdh/nih-plug`) | nice-plug (`codeberg.org/RustAudio/nice-plug`) | truce (`truce-audio/truce`) |
@@ -269,15 +274,14 @@ cargo test -p spatializer-ui                                               # 4 m
 5. Resize the window down to 400 × 300: readout stays readable, ring labels disappear, nothing overlaps.
 6. Toggle Light/Dark: both should look designed, not inverted.
 
-### Wiring it into the plugin (done in 0.2.0, `src/editor.rs`)
+### Wiring it into the plugin (done in 0.2.0, on nice-plug since 2026-12-27, `src/editor.rs`)
 
-The plan above assumed a nice-plug migration first. The plugin instead stays on nih-plug and
-implements nih-plug's `Editor` trait directly on **egui-baseview 0.7** (the same egui 0.36 as this
-crate), because `nih_plug_egui` at the pinned commit is on egui 0.31. That gives the widgets an
-unmodified egui 0.36 inside the host, `RepaintNotifier` wake-ups (the audio thread pokes it while
-the meter moves; parameter changes from the host poke it too) and no forced per-frame repaint.
-Host-driven resize is still unavailable (nih-plug's VST3 wrapper refuses it), so the window is a
-fixed 640 × 440 logical px, scaled by the host's content scale factor.
+0.2.0 stayed on nih-plug and implemented its `Editor` trait by hand. Since the move to nice-plug the
+plan above is in place: `SpatializerApp` is a `NiceEguiApp` hosted by **nice-plug-egui 0.5.1** (the
+same egui 0.36 as this crate), with `RepaintNotifier` wake-ups (the audio thread pokes it while the
+meter moves; parameter changes from the host poke it too) and no forced per-frame repaint. The host
+can resize the window from its default 640 × 440 logical px, down to 480 × 340. The size is kept
+while the plugin is loaded, but not saved with the session.
 
 - `ParamHost` implements `PositionHost` over `ParamSetter`: azimuth and elevation map to the new
   parameters (ROADMAP A3 landed with it). Distance has been a parameter since 0.3.0, but the pad does
@@ -288,11 +292,14 @@ fixed 640 × 440 logical px, scaled by the host's content scale factor.
 - The right rail has Width and Gain sliders written for the editor (same rules as the pad: Shift
   fine, double-click reset, every change a begin/set/end gesture) and an output level meter.
 - `frame.set_key_capture(KeyCapture::IgnoreAll)`: the host keeps its keyboard shortcuts.
-- Verified with `cargo test --release -p ase-project editor_smoke -- --ignored` on Windows at
-  125 % scaling: the editor fills exactly the frame size reported to the host, and a click on the
+- 0.2.0 was verified with `cargo test --release -p ase-project editor_smoke -- --ignored` on Windows
+  at 125 % scaling: the editor fills exactly the frame size reported to the host, and a click on the
   pad reaches the host as one `begin`/`set`/`end` with the expected azimuth.
-- 0.3.0 (new engine under the same window) was checked on macOS with a one-off VST3 host: opening,
-  a click, host automation, closing and reopening. For Windows it was compiled but not run.
+- The nice-plug version was checked on macOS with a one-off VST3 host: opening, a click, host
+  automation, resizing, closing and reopening. For Windows, including `editor_smoke`, it was compiled
+  but not run.
+- On Windows nice-plug opens the host's frame at 100 % and loses the request for the monitor's scale.
+  `SpatializerApp::fix_frame` repeats that request by changing the size by one pixel and back.
 
 Known gaps in the slice: no header chips (SOFA/tracking/output are mocked as checkboxes), no
 right-rail source list, no room, selection of ghost sources is reported but not acted on, and the

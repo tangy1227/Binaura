@@ -117,9 +117,6 @@ The plugin window sets direction, stereo width and gain. The other controls are 
 - The KU100 has no torso, so the weak shoulder reflections that help with height are missing.
 - Headphones are not corrected. Use diffuse-field-equalised ones or a correction plugin after this one.
 - The hall was not checked against a real hall.
-- `clap-validator` 0.4.1 still reports five failures that come from nih-plug: four about loading saved
-  state, which the earlier versions have as well, and one because nih-plug declares mono-in/stereo-out ports
-  as an in-place pair.
 
 ## Working on it
 
