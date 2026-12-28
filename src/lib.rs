@@ -1,19 +1,21 @@
 //! VST3/CLAP plugin around [`spatializer_engine`]. All signal processing lives in that crate, the window in
 //! [`editor`].
 
+mod controls;
 mod editor;
 #[cfg(all(test, windows))]
 mod editor_smoke;
+mod help;
 mod params;
+mod tap;
 
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use nice_plug::plugin::ParamValue;
 use nice_plug::prelude::*;
 use nice_plug_egui::EguiEditor;
 use parking_lot::Mutex;
-use spatializer_engine::{Engine, HrtfOptions, HrtfSet};
+use spatializer_engine::{Bypass, Engine, HrtfOptions, HrtfSet, Limiter};
 
 use editor::{EditorShared, SpatializerApp};
 use params::SpatializerParams;
@@ -21,26 +23,46 @@ use params::SpatializerParams;
 /// Samples handed to the engine at a time; host blocks may have any length.
 const CHUNK: usize = 256;
 
-/// Time for the editor's peak meter to fall by 12 dB after the signal stops.
-const PEAK_METER_DECAY_MS: f64 = 150.0;
-
-/// How much louder this engine is than versions 0.1 and 0.2 at 1 m without a room: 2.2 dB on average over
-/// four signals and eight directions.
-const LOUDER_THAN_BEFORE: f32 = 1.288;
+/// Level of this engine relative to versions 0.1 and 0.2 at 1 m without a room: -2.3 dB on average over four
+/// signals and six directions, and within 1.4 dB of that for each of them.
+const LEVEL_SINCE_0_2: f32 = 0.769;
 
 struct Spatializer {
     params: Arc<SpatializerParams>,
-    engine: Option<Engine>,
+    chain: Option<Chain>,
     input: [[f32; CHUNK]; 2],
     /// What the filters in use were built for.
     loaded: HrtfKey,
     /// A background task is computing new filters.
     building: bool,
     exchange: Arc<Mutex<Exchange>>,
-    /// Output peak for the editor's meter, linear gain.
-    peak_meter: Arc<AtomicF32>,
-    peak_meter_decay_weight: f32,
     editor: Arc<EditorShared>,
+}
+
+/// What the sound runs through, in this order. The gain comes after the engine.
+struct Chain {
+    engine: Engine,
+    limiter: Limiter,
+    bypass: Bypass,
+}
+
+impl Chain {
+    fn new(key: HrtfKey, channels: usize) -> Self {
+        let engine = Engine::with_hrtf(key.sample_rate, channels, build(key));
+        let limiter = Limiter::new(key.sample_rate);
+        let bypass = Bypass::new(key.sample_rate, engine.latency() + limiter.latency());
+        Self { engine, limiter, bypass }
+    }
+
+    fn latency(&self) -> usize {
+        self.engine.latency() + self.limiter.latency()
+    }
+
+    fn reset(&mut self) {
+        self.engine.reset();
+        self.limiter.reset();
+        self.bypass.reset();
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -70,13 +92,11 @@ impl Default for Spatializer {
     fn default() -> Self {
         Self {
             params: Arc::new(SpatializerParams::default()),
-            engine: None,
+            chain: None,
             input: [[0.0; CHUNK]; 2],
             loaded: HrtfKey::default(),
             building: false,
             exchange: Arc::default(),
-            peak_meter: Arc::new(AtomicF32::new(0.0)),
-            peak_meter_decay_weight: 1.0,
             editor: Arc::default(),
         }
     }
@@ -130,11 +150,11 @@ impl Plugin for Spatializer {
     }
 
     fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
-        editor::create(self.params.clone(), self.peak_meter.clone(), self.editor.clone())
+        editor::create(self.params.clone(), self.editor.clone())
     }
 
-    /// Versions 0.1 and 0.2 had no distance and no room, and 0.1 stored Cartesian coordinates (labelled as
-    /// degrees). Translate their sessions so that sources stay where they were and as loud as they were.
+    /// Versions 0.1 and 0.2 had no distance, no room and no limiter, and 0.1 stored Cartesian coordinates (labelled
+    /// as degrees). Translate their sessions so that sources stay where they were and as loud as they were.
     fn filter_state(state: &mut PluginState) {
         let mut old = |id: &str| match state.params.remove(id) {
             Some(ParamValue::F32(v)) => Some(v / -180.0 + 0.001),
@@ -152,8 +172,9 @@ impl Plugin for Spatializer {
         }
         state.params.insert("distance".to_owned(), ParamValue::F32(1.0));
         state.params.insert("room".to_owned(), ParamValue::String("off".to_owned()));
+        state.params.insert("limiter".to_owned(), ParamValue::Bool(false));
         if let Some(ParamValue::F32(gain)) = state.params.get_mut("gain") {
-            *gain /= LOUDER_THAN_BEFORE;
+            *gain /= LEVEL_SINCE_0_2;
         }
     }
 
@@ -170,22 +191,21 @@ impl Plugin for Spatializer {
         let channels = layout.main_input_channels.map_or(2, NonZeroU32::get) as usize;
         let key = HrtfKey { sample_rate: config.sample_rate, options: self.params.hrtf_options() };
         // Hosts call this often; only start over if something relevant changed.
-        if key != self.loaded || self.engine.as_ref().map(Engine::channels) != Some(channels) {
-            self.engine = Some(Engine::with_hrtf(key.sample_rate, channels, build(key)));
+        if key != self.loaded || self.chain.as_ref().map(|c| c.engine.channels()) != Some(channels) {
+            self.chain = Some(Chain::new(key, channels));
             self.loaded = key;
         }
-        if let Some(engine) = &self.engine {
-            context.set_latency_samples(engine.latency() as u32);
+        if let Some(chain) = &self.chain {
+            context.set_latency_samples(chain.latency() as u32);
         }
         self.editor.set_mono_input(channels == 1);
-        self.peak_meter_decay_weight =
-            0.25f64.powf((config.sample_rate as f64 * PEAK_METER_DECAY_MS / 1000.0).recip()) as f32;
+        self.editor.tap.set_rate(config.sample_rate);
         true
     }
 
     fn reset(&mut self) {
-        if let Some(engine) = &mut self.engine {
-            engine.reset();
+        if let Some(chain) = &mut self.chain {
+            chain.reset();
         }
     }
 
@@ -195,7 +215,7 @@ impl Plugin for Spatializer {
         _aux: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
-        let Some(engine) = &mut self.engine else {
+        let Some(Chain { engine, limiter, bypass }) = &mut self.chain else {
             return ProcessStatus::Error("processing before initialization");
         };
 
@@ -229,36 +249,33 @@ impl Plugin for Spatializer {
             return ProcessStatus::Error("expected a stereo output");
         };
         let editor_open = self.editor.is_open();
-        let previous_peak = self.peak_meter.load(Ordering::Relaxed);
-        let mut peak = previous_peak;
+        let mut audible = false;
         for (left, right) in left.chunks_mut(CHUNK).zip(right.chunks_mut(CHUNK)) {
             let n = left.len();
             self.input[0][..n].copy_from_slice(left);
-            self.input[1][..n].copy_from_slice(right);
+            // On a mono track the host's second channel is only there for the output.
+            self.input[1][..n].copy_from_slice(if channels == 1 { left } else { right });
             let input = [&self.input[0][..n], &self.input[1][..n]];
             engine.process(&settings, &input[..channels], left, right);
-            for (l, r) in left.iter_mut().zip(right) {
+            for (l, r) in left.iter_mut().zip(right.iter_mut()) {
                 let gain = self.params.gain.smoothed.next();
                 *l *= gain;
                 *r *= gain;
-                if editor_open {
-                    let amplitude = l.abs().max(r.abs());
-                    peak = if amplitude > peak {
-                        amplitude
-                    } else {
-                        peak * self.peak_meter_decay_weight + amplitude * (1.0 - self.peak_meter_decay_weight)
-                    };
-                }
+            }
+            let held_back = limiter.process(self.params.limiter.value(), left, right);
+            // Everything above keeps running, so that switching back is seamless.
+            bypass.process(self.params.bypass.value(), input, left, right);
+            if editor_open {
+                self.editor.limited(held_back);
+                self.editor.tap.write(input, [left, right]);
+                audible |= left.iter().chain(right.iter()).any(|v| v.abs() > 1e-4);
             }
         }
-        if editor_open {
-            self.peak_meter.store(peak, Ordering::Relaxed);
-            // Only wake the window while the meter is visibly moving (-80 dBFS floor).
-            if peak > 1e-4 || previous_peak > 1e-4 {
-                self.editor.request_repaint();
-            }
+        // Only wake the window for sound (above -80 dBFS). It keeps itself awake until its display has settled.
+        if audible {
+            self.editor.request_repaint();
         }
-        ProcessStatus::Tail(engine.tail() as u32)
+        ProcessStatus::Tail((engine.tail() + limiter.latency()) as u32)
     }
 }
 
@@ -301,6 +318,10 @@ mod tests {
         matches!(&state.params["room"], ParamValue::String(id) if id == "off")
     }
 
+    fn limiter_is_off(state: &PluginState) -> bool {
+        matches!(state.params.get("limiter"), Some(ParamValue::Bool(false)))
+    }
+
     #[test]
     fn defaults_match_the_engine() {
         let params = SpatializerParams::default();
@@ -318,8 +339,8 @@ mod tests {
                 fields: Default::default(),
             };
             Spatializer::filter_state(&mut state);
-            assert!(!state.params.contains_key("LeftRight") && room_is_off(&state));
-            assert_eq!(number(&state, "gain"), 0.5 / LOUDER_THAN_BEFORE);
+            assert!(!state.params.contains_key("LeftRight") && room_is_off(&state) && limiter_is_off(&state));
+            assert_eq!(number(&state, "gain"), 0.5 / LEVEL_SINCE_0_2);
             assert_eq!((number(&state, "distance"), number(&state, "width")), (1.0, 0.0));
             (number(&state, "azimuth"), number(&state, "elevation"))
         };
@@ -340,9 +361,9 @@ mod tests {
             fields: Default::default(),
         };
         Spatializer::filter_state(&mut state);
-        assert!(room_is_off(&state));
+        assert!(room_is_off(&state) && limiter_is_off(&state));
         let now = ["azimuth", "elevation", "width", "distance", "gain"].map(|id| number(&state, id));
-        assert_eq!(now, [30.0, -10.0, 90.0, 1.0, 2.0 / LOUDER_THAN_BEFORE]);
+        assert_eq!(now, [30.0, -10.0, 90.0, 1.0, 2.0 / LEVEL_SINCE_0_2]);
     }
 
     #[test]

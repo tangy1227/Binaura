@@ -84,28 +84,41 @@ fn interpolated_directions_match_the_measured_head() {
 fn near_sources_have_large_level_differences_even_in_the_bass() {
     // Measured on the KU100 at 90 degrees, 200 Hz.
     for (r, measured) in [(0.25, 11.0), (0.5, 5.2), (1.0, 2.7), (3.25, 0.7)] {
-        // The bass of a near source builds up slightly before the main arrival, so keep what precedes it.
-        let mut late_impulse = [0.0; 257];
-        late_impulse[256] = 1.0;
-        let ir = render(&mut plain(), &dry(90.0, 0.0, r), &[&late_impulse], 2048);
+        let ir = impulse(&mut plain(), &dry(90.0, 0.0, r), 2048);
         let ild = level(&ir[0], FS, 170.0, 230.0) - level(&ir[1], FS, 170.0, 230.0);
         assert!((ild - measured).abs() < 1.5, "{r} m: {ild} dB, measured {measured} dB");
     }
 }
 
+/// Loudness of an impulse response relative to the input, dB: pink noise from 100 Hz to 5 kHz, mean of both ears.
+fn loudness(ir: &[Vec<f32>; 2]) -> f32 {
+    let third = |i: i32| 125.0 * 2f32.powf(i as f32 / 3.0);
+    let power = |x: &[f32], i: i32| 10f32.powf(level(x, FS, third(i) * 0.891, third(i) * 1.122) / 10.0);
+    10.0 * ((0..=15).map(|i| power(&ir[0], i) + power(&ir[1], i)).sum::<f32>() / 32.0).log10()
+}
+
 #[test]
-fn level_drops_six_decibels_per_doubling_of_distance() {
-    let mut e = engine(FS, 1);
-    let mut at = |r: f32| {
-        let ir = impulse(&mut e, &dry(0.0, 0.0, r), 1024);
-        level(&ir[0], FS, 500.0, 2000.0)
-    };
-    let levels = [1.0, 2.0, 4.0, 8.0].map(&mut at);
-    for w in levels.windows(2) {
-        assert!((w[0] - w[1] - 6.02).abs() < 0.6, "{levels:?}");
+fn sources_get_louder_as_they_come_closer_but_never_louder_than_the_input() {
+    for mix in [false, true] {
+        let mut e = engine(FS, 1);
+        let mut at = |r: f32, az: f32, el: f32| loudness(&impulse(&mut e, &Settings { mix, ..dry(az, el, r) }, 1024));
+        // Far away: 6 dB per doubling, as in the open air.
+        for r in [5.0, 10.0] {
+            let drop = at(r, 30.0, 0.0) - at(2.0 * r, 30.0, 0.0);
+            assert!((drop - 6.0).abs() < 0.4, "{r} m: {drop} dB");
+        }
+        let mut loudest = f32::MIN;
+        for (az, el) in [(0.0, 0.0), (45.0, 0.0), (90.0, 0.0), (180.0, 0.0), (-80.0, 0.0), (-90.0, 30.0), (0.0, 80.0)] {
+            let levels = [6.0, 3.0, 1.5, 0.75, 0.4, 0.2, 0.15].map(|r| at(r, az, el));
+            assert!(levels.windows(2).all(|w| w[1] > w[0] - 0.05), "{az}/{el}: {levels:?}");
+            loudest = loudest.max(levels[6]);
+        }
+        // Finished music has no headroom: the loudest direction, beside the head, ends just below the input.
+        assert!((-2.0..0.0).contains(&loudest), "mix {mix}: {loudest} dB");
+        // Only the distance is levelled out. From behind a source is quieter by nature, however close it is.
+        let [far, near] = [6.0, 0.3].map(|r| at(r, 180.0, 0.0) - at(r, 0.0, 0.0));
+        assert!((near - far).abs() < 0.2 && (mix || far < -0.8), "mix {mix}: behind {far} dB far away, {near} dB close");
     }
-    // Close to the head the level is held, or a fly-by would blow up.
-    assert!(at(0.15) < levels[0] + 9.0);
 }
 
 /// Decay time from the backward-integrated energy between -5 and -25 dB, in an octave around `f`.
@@ -188,6 +201,11 @@ fn moving_sources_do_not_click() {
             let noise = clicks(&out[0][24_000..89_536]);
             assert!(noise < -80.0, "{kind:?}, mix {mix}: {noise} dB");
         }
+        // To the ear and away again within a second.
+        let distance = |t: usize| 0.2 + 3.0 * (PI * t as f32 / FS).cos().powi(2);
+        let out = tone_with(|t| Settings { azimuth: 90.0, distance: distance(t), room: room(kind), ..Default::default() });
+        let noise = clicks(&out[0][24_000..89_536]);
+        assert!(noise < -80.0, "{kind:?}, coming closer: {noise} dB");
     }
 }
 
@@ -267,17 +285,37 @@ fn filters_fit_into_the_fft() {
     // What does not fit wraps around, and then the output depends on where in a hop the sound falls.
     let mut e = engine(FS, 1);
     for mix in [false, true] {
-        for azimuth in [20.0, 90.0] {
-            let s = Settings { mix, ..dry(azimuth, 0.0, 1.0) };
-            let first = impulse(&mut e, &s, 512);
-            for at in (1..64).step_by(6) {
-                let mut x = vec![0.0; at + 1];
-                x[at] = 1.0;
-                e.reset();
-                let later = render(&mut e, &s, &[&x], 511).map(|c| c[at..].to_vec());
-                let d = difference(&later, &first);
-                assert!(d < -45.0, "mix {mix}, {azimuth} degrees, {at} samples later: {d} dB");
+        for azimuth in [20.0, 90.0, -110.0] {
+            for distance in [0.15, 0.3, 1.0, 5.0] {
+                let s = Settings { mix, ..dry(azimuth, 0.0, distance) };
+                let first = impulse(&mut e, &s, 512);
+                for at in (1..64).step_by(6) {
+                    let mut x = vec![0.0; at + 1];
+                    x[at] = 1.0;
+                    e.reset();
+                    let later = render(&mut e, &s, &[&x], 511).map(|c| c[at..].to_vec());
+                    let d = difference(&later, &first);
+                    assert!(d < -52.0, "mix {mix}, {azimuth} degrees, {distance} m, {at} samples later: {d} dB");
+                }
             }
+        }
+    }
+}
+
+#[test]
+fn steady_tones_stay_pure() {
+    // A bass note right at the ear, the hardest case: whatever is not the tone is distortion.
+    for (f, limit) in [(60.0, -58.0), (1000.0, -58.0)] {
+        for distance in [0.2, 1.5] {
+            let x: Vec<f32> = (0..48_000).map(|i| 0.5 * (TAU * f * i as f32 / FS).sin()).collect();
+            let out = render(&mut engine(FS, 1), &dry(90.0, 0.0, distance), &[&x], 0);
+            let part = &out[0][12_000..44_768];
+            let hann: Vec<f32> = part.iter().enumerate().map(|(i, v)| v * (PI * i as f32 / part.len() as f32).sin().powi(4)).collect();
+            let power: Vec<f32> = spectrum(&hann, 32_768).iter().map(|c| c.norm_sqr()).collect();
+            let near = |k: usize| (k as f32 * FS / 32_768.0 - f).abs() < 12.0;
+            let sum = |tone: bool| (4..power.len()).filter(|k| near(*k) == tone).map(|k| power[k]).sum::<f32>();
+            let d = 10.0 * (sum(false) / sum(true)).log10();
+            assert!(d < limit, "{f} Hz at {distance} m: {d} dB");
         }
     }
 }
@@ -303,7 +341,11 @@ fn stereo_channels_sit_left_and_right_of_the_centre() {
             stereo.reset();
             let ir = render(&mut stereo, &s, &input, 511);
             let mut mono = impulse(&mut engine(FS, 1), &Settings { azimuth, ..s }, 512);
-            mono.iter_mut().flatten().for_each(|v| *v *= 0.5f32.sqrt());
+            // Both channels share the level that suits their mean, so that the pair keeps its balance.
+            let energy = |h: &[Vec<f32>; 2]| h.iter().flatten().map(|v| v * v).sum::<f32>();
+            let gain = (energy(&ir) / energy(&mono)).sqrt();
+            assert!((20.0 * gain.log10() + 3.0).abs() < 0.5, "{kind:?} {azimuth}: {gain}");
+            mono.iter_mut().flatten().for_each(|v| *v *= gain);
             // The late field differs on purpose: each channel gets its own.
             let limit = if kind == RoomKind::Off { -80.0 } else { -8.0 };
             assert!(difference(&ir, &mono) < limit, "{kind:?} {azimuth}: {}", difference(&ir, &mono));

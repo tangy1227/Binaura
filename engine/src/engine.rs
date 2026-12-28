@@ -15,8 +15,14 @@ use crate::room::{norm, Room, RoomConfig, RoomKind, Shelf, IMAGES, SPEED_OF_SOUN
 const PATHS: usize = 1 + IMAGES;
 /// Reflections are re-aimed in turn, one group per hop.
 const GROUPS: usize = 4;
-/// Below this distance the overall level stops rising; interaural and direct/reverberant cues go on.
-const LOUDEST: f32 = 0.5;
+/// The loudness (as a power, relative to the input) that the direct sound approaches near the head, on average
+/// over all directions. Far away it falls by 6 dB per doubling of the distance; without a limit it would be
+/// 14 dB above the input at 0.2 m, and finished music has no headroom for that. With this value the loudest
+/// direction, beside the head, ends just below the input. Everything else about a close source, and the
+/// differences between directions, are left as they are.
+const CLOSEST: f32 = 0.65;
+/// The band in which music has most of its loudness (Hz).
+const LOUD_BAND: (f32, f32) = (100.0, 5000.0);
 /// Mix mode takes the bass out of the room below this frequency (Hz). Down there a few strong reflections
 /// interfere with the direct sound and colour it.
 const MIX_ROOM_CORNER: f32 = 300.0;
@@ -152,6 +158,12 @@ pub struct Engine {
     /// Extra decay of the tail before the direct sound arrives (depends on distance).
     late_gain: f32,
     late_shelf_state: [f32; LINES],
+    /// Share of each bin in the loudness of music, adding up to 1.
+    loudness: Vec<f32>,
+    /// Loudness (as a power) that distance and head give each source's direct sound now, before `level`.
+    direct: [f32; 2],
+    /// Gain on everything, held back for close sources (see [`CLOSEST`]).
+    level: f32,
 
     active_room: RoomConfig,
     wet: f32,
@@ -172,12 +184,20 @@ pub struct Engine {
     steady: Ears,
     before: Ears,
     after: Ears,
-    shape: [Vec<f32>; 2],
-    flat: Vec<f32>,
+    shape: [Vec<Complex32>; 2],
+    flat: Vec<Complex32>,
 }
 
 fn ears(bins: usize) -> Ears {
     [vec![Complex32::default(); bins], vec![Complex32::default(); bins]]
+}
+
+/// Share of each bin in the loudness of music: that of pink noise within [`LOUD_BAND`].
+fn loudness(step: f32, bins: usize) -> Vec<f32> {
+    let clamp = |f: f32| f.clamp(LOUD_BAND.0, LOUD_BAND.1);
+    let share: Vec<f32> = (0..bins).map(|k| (clamp((k as f32 + 0.5) * step) / clamp((k as f32 - 0.5) * step)).ln()).collect();
+    let sum: f32 = share.iter().sum();
+    share.iter().map(|s| s / sum).collect()
 }
 
 /// Add `x` through a filter moving from `h` towards `next`: `from` and `to` are the positions of the
@@ -276,6 +296,9 @@ impl Engine {
             late_fade: false,
             late_gain: 1.0,
             late_shelf_state: [0.0; LINES],
+            loudness: loudness(fs / n as f32, bins),
+            direct: [0.0; 2],
+            level: 1.0,
             active_room: settings.room,
             wet: 0.0,
             turn: 0,
@@ -293,8 +316,8 @@ impl Engine {
             steady: ears(bins),
             before: ears(bins),
             after: ears(bins),
-            shape: [vec![0.0; bins], vec![0.0; bins]],
-            flat: vec![1.0; bins],
+            shape: [vec![Complex32::default(); bins], vec![Complex32::default(); bins]],
+            flat: vec![Complex32::new(1.0, 0.0); bins],
         };
         engine.configure_room(settings.room);
         engine.aim_late();
@@ -408,7 +431,6 @@ impl Engine {
         // Two coherent channels add up; -3 dB each keeps typical stereo material at the level of mono.
         let gain = if stereo { std::f32::consts::FRAC_1_SQRT_2 } else { 1.0 };
         let (a, e, r) = ((az + offset).to_radians(), el.clamp(-90.0, 90.0).to_radians(), ln_r.exp());
-        let gain = gain * (r / LOUDEST).min(1.0);
         let unit = [a.cos() * e.cos(), a.sin() * e.cos(), e.sin()];
         let travel = if doppler { r / SPEED_OF_SOUND * self.fs } else { 0.0 };
 
@@ -432,11 +454,24 @@ impl Engine {
         }
         let delay = delay.min(self.sources[source].max_delay(self.hop));
         let path = &mut self.paths[i];
-        let shape: [&[f32]; 2] = if kind == 0 { [&self.shape[0], &self.shape[1]] } else { [&self.flat, &self.flat] };
+        let shape: [&[Complex32]; 2] = if kind == 0 { [&self.shape[0], &self.shape[1]] } else { [&self.flat, &self.flat] };
         if kind == 0 && self.mix {
             self.hrtf.filter_mix(dir, itd, shape, &mut path.next);
         } else {
             self.hrtf.filter(dir, itd, shape, &mut path.next);
+        }
+        if kind == 0 {
+            // Only what distance and head do counts, not how loud this direction is by itself: sound from
+            // behind is quieter by nature and has to stay so.
+            let (mut here, mut own) = (0.0, 0.0);
+            for (ear, shape) in path.next.iter().zip(shape) {
+                for ((h, s), w) in ear.iter().zip(shape).zip(&self.loudness).filter(|(_, w)| **w > 0.0) {
+                    let power = w * h.norm_sqr();
+                    here += power;
+                    own += power / s.norm_sqr();
+                }
+            }
+            self.direct[source] = here / own;
         }
         let hops = if kind == 0 { 1 } else { GROUPS };
         path.fade = hops;
@@ -520,6 +555,10 @@ impl Engine {
                 }
             }
         }
+        let to = (1.0 + self.direct.iter().sum::<f32>() / CLOSEST).sqrt().recip();
+        let from = if self.primed { self.level } else { to };
+        self.level = to;
+        let level = |n: usize| from + (to - from) * (n + 1) as f32 / hop as f32;
         self.primed = true;
 
         for acc in [&mut self.steady, &mut self.before, &mut self.after] {
@@ -580,9 +619,8 @@ impl Engine {
             self.late.process(&self.room_feed, &mut self.late_out);
             // The tail is timed from the moment of emission; the direct sound took r/c to get here.
             let r = norm(self.room.contain([self.pose.value[2].exp(), 0.0, 0.0]));
-            let near = (self.pose.value[2].exp() / LOUDEST).min(1.0);
             let stereo = if self.sources.len() == 2 { std::f32::consts::FRAC_1_SQRT_2 } else { 1.0 };
-            let gain = near * stereo * (-6.9 * r / (SPEED_OF_SOUND * self.room.rt[1])).exp();
+            let gain = stereo * (-6.9 * r / (SPEED_OF_SOUND * self.room.rt[1])).exp();
             let from = self.late_gain;
             self.late_gain = gain;
             for k in 0..LINES {
@@ -625,6 +663,7 @@ impl Engine {
                     *o += (t * scale - *o) * (n + 1) as f32 / hop as f32;
                 }
             }
+            self.output[e].iter_mut().enumerate().for_each(|(n, o)| *o *= level(n));
         }
     }
 }

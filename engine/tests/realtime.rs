@@ -7,7 +7,7 @@ use std::cell::Cell;
 use std::f32::consts::{PI, TAU};
 
 use common::*;
-use spatializer_engine::{HrtfOptions, RoomConfig, RoomKind, Settings};
+use spatializer_engine::{Bypass, HrtfOptions, Limiter, RoomConfig, RoomKind, Settings};
 
 struct Counting;
 
@@ -49,6 +49,8 @@ fn never_allocates_while_processing() {
     let (mut l, mut r) = (vec![0.0; 480], vec![0.0; 480]);
     assert!(allocations(|| drop(vec![0u8; 8])) == 2, "the counter itself must work");
     let mut old = None;
+    let mut limiter = Limiter::new(48_000.0);
+    let mut bypass = Bypass::new(48_000.0, e.latency() + limiter.latency());
     let n = allocations(|| {
         for i in 0..400 {
             let kind = [RoomKind::Studio, RoomKind::Hall, RoomKind::Off, RoomKind::Living][i / 100];
@@ -62,11 +64,18 @@ fn never_allocates_while_processing() {
                 ..Default::default()
             };
             e.process(&s, &[&x, &x], &mut l, &mut r);
+            // Falling and rising levels fill the limiter's memory in every way.
+            let boost = 1.0 + (i % 23) as f32;
+            l.iter_mut().zip(&mut r).enumerate().for_each(|(n, (l, r))| (*l, *r) = (*l * boost, *r * n as f32 * 0.01));
+            limiter.process(i % 90 < 80, &mut l, &mut r);
+            bypass.process(i % 30 > 20, [&x, &x], &mut l, &mut r);
             if i == 150 {
                 old = Some(e.set_hrtf(other.clone()));
             }
             if i == 300 {
                 e.reset();
+                limiter.reset();
+                bypass.reset();
             }
         }
     });
@@ -83,8 +92,11 @@ fn block_size_does_not_matter() {
             let mut e = engine(48_000.0, 1);
             let mut out = [vec![0.0; x.len()], vec![0.0; x.len()]];
             let [l, r] = &mut out;
+            let mut limiter = Limiter::new(48_000.0);
             for ((x, l), r) in x.chunks(block).zip(l.chunks_mut(block)).zip(r.chunks_mut(block)) {
                 e.process(&s, &[x], l, r);
+                l.iter_mut().chain(&mut *r).for_each(|v| *v *= 2.0);
+                limiter.process(true, l, r);
             }
             assert!(out[0].iter().any(|v| v.abs() > 0.1));
             assert!(*reference.get_or_insert_with(|| out.clone()) == out, "block size {block} changes the output, mix {mix}");
@@ -104,6 +116,13 @@ fn bad_samples_do_no_lasting_harm() {
     let a = render(&mut engine(48_000.0, 1), &s, &[&x], 9600);
     let b = render(&mut engine(48_000.0, 1), &s, &[&clean], 9600);
     assert!(a == b);
+    // The limiter sees what the gain has made of the engine's output, which can overflow.
+    let limited = |x: &[f32]| {
+        let (mut l, mut r) = (x.to_vec(), x.to_vec());
+        Limiter::new(48_000.0).process(true, &mut l, &mut r);
+        l
+    };
+    assert!(limited(&x) == limited(&clean));
 }
 
 #[test]
@@ -146,7 +165,7 @@ fn wild_automation_stays_bounded() {
         e.process(&s, &[&x, &x], &mut l, &mut r);
         peak = l.iter().chain(&r).fold(peak, |p, v| if v.is_finite() { p.max(v.abs()) } else { f32::INFINITY });
     }
-    assert!(peak < 12.0, "peak {peak}");
+    assert!(peak < 6.0, "peak {peak}");
 }
 
 #[test]

@@ -131,6 +131,8 @@ the reference for parameter-widget conventions); `vizia/vizia-plug` + `vizia-plu
 
 ## 4c. Redesign
 
+**Update 2026-12-27:** this is the plan from September. What was built from it, and where it differs, is in section 4e.
+
 Assumptions: single mono source now, N sources later (ROADMAP A10), distance (A9), head tracking
 (A12) and a small FDN room (A11) planned; window resizable by the plugin from 400 × 300 up;
 no typed entry; the user is listening, not reading.
@@ -280,17 +282,10 @@ cargo test -p spatializer-ui                                               # 4 m
 plan above is in place: `SpatializerApp` is a `NiceEguiApp` hosted by **nice-plug-egui 0.5.1** (the
 same egui 0.36 as this crate), with `RepaintNotifier` wake-ups (the audio thread pokes it while the
 meter moves; parameter changes from the host poke it too) and no forced per-frame repaint. The host
-can resize the window from its default 640 × 440 logical px, down to 480 × 340. The size is kept
-while the plugin is loaded, but not saved with the session.
+can resize the window; the size is kept while the plugin is loaded, but not saved with the session.
 
-- `ParamHost` implements `PositionHost` over `ParamSetter`: azimuth and elevation map to the new
-  parameters (ROADMAP A3 landed with it). Distance has been a parameter since 0.3.0, but the pad does
-  not edit it yet: it runs with `distance_enabled(false)` and the readout drops the distance.
-- The two ghost dots are the left and right input channels (`azimuth ± width/2`), drawn with
-  `select_others(false)` so clicking near one places the source instead of selecting it. On a mono
-  track (possible since 0.3.0) there are no dots and the Width slider is disabled.
-- The right rail has Width and Gain sliders written for the editor (same rules as the pad: Shift
-  fine, double-click reset, every change a begin/set/end gesture) and an output level meter.
+- `ParamHost` implements `PositionHost` over `ParamSetter`: azimuth, elevation, distance and width map
+  to the parameters of the same name.
 - `frame.set_key_capture(KeyCapture::IgnoreAll)`: the host keeps its keyboard shortcuts.
 - 0.2.0 was verified with `cargo test --release -p ase-project editor_smoke -- --ignored` on Windows
   at 125 % scaling: the editor fills exactly the frame size reported to the host, and a click on the
@@ -301,6 +296,102 @@ while the plugin is loaded, but not saved with the session.
 - On Windows nice-plug opens the host's frame at 100 % and loses the request for the monitor's scale.
   `SpatializerApp::fix_frame` repeats that request by changing the size by one pixel and back.
 
-Known gaps in the slice: no header chips (SOFA/tracking/output are mocked as checkboxes), no
-right-rail source list, no room, selection of ghost sources is reported but not acted on, and the
-keyboard nudges are best-effort.
+## 4e. The window since 2026-12-27
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ Spatializer  [A Raw|B Processed]      Help (●)  [Listener ▾] │
+├──────────────────────┬───────┬───────────────────────┬───────┤
+│       Front          │ +90   │ [Samples|Level|Lissaj]│ −1.0dB│
+│   ╭───────────╮      │  ┃    │        scope          │ ▮ ▮ ▀ │
+│ L │ L  ●  R   │ R    │  ●    │                       │ ▮ ▮   │
+│   │    (◯)    │      │  ┃    │ Correlation     +0.58 │ ▮ ▮   │
+│   ╰───────────╯      │ −90   │ ───╮╭──────           │ ▮ ▮   │
+│ 36° left · 1.50 m · 60° wide │    ╰╯                 │ L R Lim
+├──────────────┬───────┴───────┴──────────────┬────────┴───────┤
+│ SOURCE       │ ROOM  Off Studio Living ...  │ OUTPUT Mix Mode│
+│ Distance [⚿] │ Level     Size      Decay    │ Gain           │
+│ Width        │                              │ Limiter −2.1 dB│
+└──────────────┴──────────────────────────────┴────────────────┘
+```
+
+**Amber can be moved, teal is the sound** (token `signal`), red is a problem. L and R have a colour each, always
+with their letter.
+
+### The pad
+
+- Angle = azimuth, radius = distance, on the parameter's own scale. A click or drag sets both.
+- Dragging the L or R marker changes the stereo width and nothing else. Rings around the markers show how loud
+  each input channel is. On a mono track there are no markers and Width is greyed out.
+- The padlock next to *Distance* locks the distance for the pad: a click or drag then only sets the direction, and the
+  ring the source runs on is drawn. The slider and automation still change it. The lock is a persistent field
+  (`#[persist = "distance_lock"]`), saved with the session but no parameter, because there is nothing to automate.
+  A lock that changes during a drag (a session being loaded) counts from the next drag on.
+- The outline is the room, in the same scale (straight walls bend because the scale is compressed). The small
+  dots are the engine's 24 reflections per channel, drawn where they seem to come from. They light up when the
+  sound that took that way arrives. Both come from `RoomMap`, which uses the engine's own calculation.
+- A source can be placed beyond the walls. Its direct sound then keeps getting quieter, while its reflections stay
+  as they are for a source at the wall, so a small room hardly gets quieter.
+
+### A/B and Help
+
+- **A/B** plays the input as it came in (A) or the plugin's output (B). It is the parameter *Bypass*
+  (`#[id = "bypass"]`, marked as the host's bypass), so it is saved with the session and can be automated. While A
+  plays, "Raw input" stands in the header and everything that has no effect then is dimmed, but it can still be set.
+  Scope and meters show what is heard.
+- A is the input itself, sample by sample, without Gain and limiter, delayed by the plugin's latency so that
+  switching changes only the sound and never the timing (`engine/src/bypass.rs`, 10 ms fade). It is therefore not
+  matched in loudness: with a loud finished mix and default settings A was about 3 dB louder.
+- **Help** is off by default. Off: one short hint after half a second of rest. On: name, meaning, effect and what the
+  mouse can do, at once, beside the group the part belongs to, so that no control of that group is covered. The mouse
+  shortcuts that used to stand in the header are there now.
+- All texts are in `src/help.rs`. `PadResponse::pointed` says which part of the pad is under the mouse: the orange dot,
+  L, R, the arc between them, the head, a reflection, a wall, the numbers or the floor.
+- A new control has to come with a `Help`; the constructors in `controls.rs` ask for it.
+
+### The signal
+
+The right half shows what is heard: the plugin's output after Gain and limiter, or the raw input. The views follow the Imager of iZotope's Ozone, as
+[its manual](https://s3.amazonaws.com/izotopedownloads/docs/ozone9/en/imager/index.html) describes them:
+
+| | Ozone's name | What is drawn here |
+|---|---|---|
+| Samples | Polar Sample | One dot per sample. Up = the same in both ears, 45° = one ear only, below = opposite polarity. Dots fade in half a second. |
+| Level | Polar Level | Energy per direction, smoothed over 0.15 s |
+| Lissajous | Lissajous | Left against right, turned by 45° |
+| Correlation | Correlation Trace | Over the last 8 s, red below zero |
+| Meters | (separate in Ozone) | Peak level per ear, held for 1.5 s. The mark on top stays red after full scale until it is clicked. |
+
+The scope's scale changes in steps of 6 dB, shown at its rim, and its radius is not linear: −12 dB is drawn at
+about half of it, because most samples are far below the peaks. At 48 kHz every fourth sample is drawn.
+
+It differs from Ozone in one way that matters: a source at the side does not make a straight line towards L or R
+here, because the ears also get it at different times. A wide cloud and a low correlation are normal for binaural
+sound. Mix Mode and mono playback are where the correlation deserves a look.
+
+The bar *Lim* beside the meters shows how far the limiter turns the sound down (`limiter_meter`, `Limiting`). It hangs
+from the top and has a scale of its own, 0 to 15 dB: on the 60 dB of the ear meters a few dB would hardly show. The
+lines of both scales are level. The white line holds the most of the last second, then falls by 12 dB per second; the
+number next to the *Limiter* switch says the same. Between large host buffers the bar waits instead of flickering. It is
+greyed out while the limiter is off or the raw input plays. With the limiter on, the marks on top of the ear meters stay
+dark.
+
+The audio thread writes both input and output into a ring of atomics (`src/tap.rs`) while the window is open. It
+never waits and never allocates. The window sleeps when nothing sounds and nothing moves.
+
+### Checked
+
+- `cargo test --lib` runs the whole window without a screen and moves a simulated mouse: every parameter can be
+  reached, every change is one begin/set/end, nothing overlaps between 700 × 460 and 2400 × 1400. One test looks for
+  everything that can be clicked or dragged and fails if it has no explanation, or one that names another parameter.
+- In the test host with a whole finished track: A is the input bit by bit, B the same as before A/B was added, and
+  switching every 0.75 s stays between the two during the fades.
+- In a VST3 test host on macOS: the new window changed neither the sound nor saved sessions (byte-identical; the
+  level and the limiter came later); clicks, automation, resizing and reopening work. Ten seconds of playing took 2.0 to 2.4 s of CPU time, test host
+  included: 0.25 to 0.35 s more than with the smaller window before it. In silence there is no difference.
+- Not checked: any real DAW, and Windows beyond compiling (including `editor_smoke`).
+
+### Gaps
+
+No SOFA picker, no head tracking, no loudness matching for A/B. The window's size, the chosen scope view and *Help* are
+kept while the plugin is loaded but not saved with the session.

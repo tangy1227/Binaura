@@ -2,6 +2,7 @@
 //!
 //! The `#[id]` strings are stored in sessions and automation: rename fields freely, never the IDs.
 
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use nice_plug::prelude::*;
@@ -82,6 +83,16 @@ pub struct SpatializerParams {
     pub mix_mode: BoolParam,
     #[id = "gain"]
     pub gain: FloatParam,
+    /// Holds peaks below full scale, after the gain.
+    #[id = "limiter"]
+    pub limiter: BoolParam,
+    /// Plays the input as it came in, to compare (A/B in the window). Hosts take it for their own bypass button.
+    #[id = "bypass"]
+    pub bypass: BoolParam,
+
+    /// The window's pad leaves the distance alone. Saved with the session, but nothing to automate, so no parameter.
+    #[persist = "distance_lock"]
+    pub distance_lock: AtomicBool,
 }
 
 fn angle(name: &str, limit: f32) -> FloatParam {
@@ -168,6 +179,12 @@ impl Default for SpatializerParams {
             doppler: BoolParam::new("Doppler", engine.doppler),
             mix_mode: BoolParam::new("Mix Mode", engine.mix),
             gain: decibels("Gain", 30.0).with_smoother(SmoothingStyle::Logarithmic(50.0)),
+            limiter: BoolParam::new("Limiter", true),
+            bypass: BoolParam::new("Bypass", false)
+                .with_value_to_string(formatters::v2s_bool_bypass())
+                .with_string_to_value(formatters::s2v_bool_bypass())
+                .make_bypass(),
+            distance_lock: AtomicBool::new(false),
         }
     }
 }

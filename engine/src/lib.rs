@@ -12,13 +12,17 @@
 //! See `SPATIALIZER.md` in the repository root for the measurements behind the design.
 #![forbid(unsafe_code)]
 
+mod bypass;
 mod delay;
 mod engine;
 mod hrtf;
 mod late;
+mod limiter;
 mod nearfield;
 mod room;
 
+pub use bypass::Bypass;
 pub use engine::{Engine, Settings};
 pub use hrtf::{HrtfOptions, HrtfSet};
-pub use room::{RoomConfig, RoomKind};
+pub use limiter::Limiter;
+pub use room::{Reflection, RoomConfig, RoomKind, RoomMap};

@@ -2,6 +2,8 @@
 
 use std::f32::consts::PI;
 
+use realfft::num_complex::Complex32;
+
 pub const SPEED_OF_SOUND: f32 = 343.0;
 /// Images of order one (6) and two (18).
 pub const IMAGES: usize = 24;
@@ -210,12 +212,91 @@ impl Room {
     }
 
     /// Spectrum of the direct sound after `distance` metres of air.
-    pub fn direct_shape(&self, distance: f32, gain: f32, shape: &mut [f32]) {
+    pub fn direct_shape(&self, distance: f32, gain: f32, shape: &mut [Complex32]) {
         for (s, a) in shape.iter_mut().zip(&self.air) {
             let x = (1.0 - a * distance * 0.125).max(0.0);
             let x = x * x;
             let x = x * x;
-            *s = gain * x * x; // ~exp(-a * distance)
+            *s = Complex32::new(gain * x * x, 0.0); // ~exp(-a * distance)
+        }
+    }
+}
+
+/// One early reflection, seen from the listener.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Reflection {
+    /// Direction in the room, in degrees. The rotation of the head is not applied.
+    pub azimuth: f32,
+    pub elevation: f32,
+    /// Length of its way to the listener, in metres.
+    pub distance: f32,
+    /// Amplitude on arrival at room level 1, where the direct sound from 1 m away has 1.
+    pub gain: f32,
+    /// Seconds between the direct sound and this reflection.
+    pub delay: f32,
+}
+
+/// The walls and early reflections as the engine places them, for drawing. Creating one allocates, so it does
+/// not belong on the audio thread.
+pub struct RoomMap(Room);
+
+impl RoomMap {
+    pub fn new(cfg: &RoomConfig) -> Self {
+        let mut room = Room::new(48_000.0, 2);
+        room.configure(cfg);
+        Self(room)
+    }
+
+    pub fn configure(&mut self, cfg: &RoomConfig) {
+        self.0.configure(cfg);
+    }
+
+    /// Metres from the listener to the walls in front, on the left, behind and on the right.
+    pub fn walls(&self) -> [f32; 4] {
+        let ([l, w, _], [x, y, _]) = (self.0.dims, self.0.listener);
+        [l - x, w - y, x, y]
+    }
+
+    /// Reflections of a source in the given direction, for as long as it stays inside the walls.
+    pub fn reflections(&self, azimuth: f32, elevation: f32, distance: f32) -> impl Iterator<Item = Reflection> + '_ {
+        let (a, e) = (azimuth.to_radians(), elevation.clamp(-90.0, 90.0).to_radians());
+        let p = self.0.contain([a.cos() * e.cos(), a.sin() * e.cos(), e.sin()].map(|u| u * distance));
+        (0..self.0.lattice.len()).map(move |n| {
+            let Image { pos: [x, y, z], distance, shelf } = self.0.image(n, p);
+            Reflection {
+                azimuth: y.atan2(x).to_degrees(),
+                elevation: z.atan2(x.hypot(y)).to_degrees(),
+                distance,
+                gain: (0.5 * (shelf.bass * shelf.bass + shelf.treble * shelf.treble)).sqrt() / distance,
+                delay: ((distance - norm(p)) / SPEED_OF_SOUND).max(0.0),
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_map_shows_mirror_images_behind_the_walls() {
+        let map = RoomMap::new(&RoomConfig { kind: RoomKind::Studio, size: 1.0, decay: 1.0 });
+        let [front, left, back, right] = map.walls();
+        assert!((front + back - 7.6).abs() < 1e-4 && (left + right - 5.7).abs() < 1e-4);
+        let all: Vec<_> = map.reflections(0.0, 0.0, 1.5).collect();
+        assert_eq!(all.len(), IMAGES);
+        // A source 1.5 m in front is mirrored by the wall behind it and by the one behind the listener.
+        let at = |azimuth: f32, distance: f32| {
+            all.iter().any(|r| {
+                let turn = (r.azimuth - azimuth + 180.0).rem_euclid(360.0) - 180.0;
+                turn.abs() < 0.01 && r.elevation.abs() < 0.01 && (r.distance - distance).abs() < 1e-3
+            })
+        };
+        assert!(at(0.0, 2.0 * front - 1.5) && at(180.0, 2.0 * back + 1.5));
+        assert!(at((2.0 * left).atan2(1.5).to_degrees(), (2.0 * left).hypot(1.5)));
+        for r in &all {
+            assert!((r.delay - (r.distance - 1.5) / SPEED_OF_SOUND).abs() < 1e-5);
+            assert!(r.gain > 0.0 && r.gain < 1.0 / 1.5, "louder than the direct sound: {r:?}");
         }
     }
 }

@@ -1,10 +1,17 @@
-//! Level changes at the ears when a source comes closer than the 3.25 m at which the HRTFs were
-//! measured, from the exact solution for a point source near a rigid sphere (Duda & Martens 1998).
+//! What changes at the ears when a source comes closer than the 3.25 m at which the HRTFs were measured,
+//! from the exact solution for a point source near a rigid sphere (Duda & Martens 1998).
+//!
+//! The change is a minimum-phase filter and extra travel time: together they give the exact phase to within
+//! 4 us. The phase must not be left out. A bare level change starts before the sound arrives, does not fit
+//! in front of it in the FFT and is then heard as distortion.
 //!
 //! Checked against the KU100 measured at 0.25-1.5 m: this alone brings the interaural level error at
 //! 0.25 m from 6.3 dB to 0.7 dB below 1.5 kHz. Parallax correction made it worse and is not applied.
 
-use realfft::num_complex::Complex;
+use realfft::num_complex::{Complex, Complex32};
+use realfft::RealFftPlanner;
+
+use crate::hrtf::{smoothstep, Fitter, MinPhase, ASSET_FS, BINS};
 
 /// Radius of the sphere that behaves most like the KU100 (fitted on half of the measured azimuths; the
 /// other half and a second measurement grid agree). The textbook 8.75 cm underestimates the effect.
@@ -15,6 +22,10 @@ const NEAREST: f32 = 0.15;
 const RADII: usize = 14;
 const ANGLES: usize = 19;
 const FREQS: usize = 12;
+/// Length of a filter at 48 kHz, and of the part in which it fades out. It has to fit behind the ear's own
+/// response.
+const TAPS: usize = 96;
+const FADE: f32 = 48.0;
 
 /// Pressure on the sphere at `angle` from the source, relative to the free field at its centre.
 fn sphere(r: f64, angle: f64, f: f64) -> f64 {
@@ -39,48 +50,51 @@ fn sphere(r: f64, angle: f64, f: f64) -> f64 {
 }
 
 pub struct NearField {
-    /// Linear gain, `[radius][angle][frequency]`.
-    table: Vec<f32>,
-    /// For each output bin: position on the table's frequency axis.
-    pos: Vec<(usize, f32)>,
+    /// Minimum-phase filters on the host's frequency grid, `[radius][angle][bin]`.
+    filters: Vec<Complex32>,
+    bins: usize,
 }
 
 impl NearField {
     pub fn new(fs: f32, bins: usize) -> Self {
         let freq = |i: usize| 100.0 * 160f64.powf(i as f64 / (FREQS - 1) as f64);
-        let mut table = Vec::with_capacity(RADII * ANGLES * FREQS);
-        for r in 0..RADII {
-            let r = NEAREST as f64 * (REF / NEAREST as f64).powf(r as f64 / (RADII - 1) as f64);
-            for a in 0..ANGLES {
-                let a = std::f64::consts::PI * a as f64 / (ANGLES - 1) as f64;
-                table.extend((0..FREQS).map(|f| (sphere(r, a, freq(f)) / sphere(REF, a, freq(f))) as f32));
+        let mut planner = RealFftPlanner::new();
+        let (mut phase, mut fitter) = (MinPhase::new(&mut planner), Fitter::new(&mut planner));
+        let window: Vec<f32> = (0..TAPS).map(|t| smoothstep((TAPS - t) as f32 / FADE)).collect();
+        let step = fs / (2 * (bins - 1)) as f32;
+        let (mut change, mut angle) = ([0.0f32; BINS], [0.0f32; BINS]);
+        let mut spec = [Complex32::default(); BINS];
+        let mut filters = vec![Complex32::default(); RADII * ANGLES * bins];
+        for (i, out) in filters.chunks_exact_mut(bins).enumerate() {
+            let r = NEAREST as f64 * (REF / NEAREST as f64).powf((i / ANGLES) as f64 / (RADII - 1) as f64);
+            let a = std::f64::consts::PI * (i % ANGLES) as f64 / (ANGLES - 1) as f64;
+            let gain: [f32; FREQS] = std::array::from_fn(|f| (sphere(r, a, freq(f)) / sphere(REF, a, freq(f))).ln() as f32);
+            for (k, c) in change.iter_mut().enumerate() {
+                let hz = (k as f32 * ASSET_FS / (2 * (BINS - 1)) as f32).max(100.0);
+                let x = ((hz / 100.0).ln() / 160f32.ln() * (FREQS - 1) as f32).min(FREQS as f32 - 1.001);
+                *c = gain[x as usize] * (1.0 - x.fract()) + gain[x as usize + 1] * x.fract();
             }
+            phase.compute(&change, &mut angle);
+            for ((s, c), a) in spec.iter_mut().zip(&change).zip(&angle) {
+                *s = Complex32::from_polar(c.exp(), *a);
+            }
+            fitter.run(&mut spec, &window, step, out);
         }
-        let pos = (0..bins)
-            .map(|k| {
-                let f = (k as f64 * fs as f64 / (2 * (bins - 1)) as f64).max(100.0);
-                let x = ((f / 100.0).ln() / 160f64.ln() * (FREQS - 1) as f64).min((FREQS - 1) as f64 - 1e-6);
-                (x as usize, x.fract() as f32)
-            })
-            .collect();
-        Self { table, pos }
+        Self { filters, bins }
     }
 
-    /// Gain per bin for the ear on side `side` (+1 left, -1 right), multiplied into `shape`.
-    pub fn apply(&self, r: f32, dir: [f32; 3], side: f32, shape: &mut [f32]) {
+    /// Multiply `shape` by the filter for the ear on side `side` (+1 left, -1 right). Allocation-free.
+    pub fn apply(&self, r: f32, dir: [f32; 3], side: f32, shape: &mut [Complex32]) {
         if r >= REF as f32 {
             return;
         }
         let x = ((r.max(NEAREST) / NEAREST).ln() / (REF as f32 / NEAREST).ln() * (RADII - 1) as f32).min(RADII as f32 - 1.001);
         let y = ((dir[1] * side).clamp(-1.0, 1.0).acos() / std::f32::consts::PI * (ANGLES - 1) as f32).min(ANGLES as f32 - 1.001);
         let (i, j, tx, ty) = (x as usize, y as usize, x.fract(), y.fract());
-        let row = |i: usize, j: usize| &self.table[(i * ANGLES + j) * FREQS..][..FREQS];
-        let g: [f32; FREQS] = std::array::from_fn(|f| {
-            (row(i, j)[f] * (1.0 - ty) + row(i, j + 1)[f] * ty) * (1.0 - tx)
-                + (row(i + 1, j)[f] * (1.0 - ty) + row(i + 1, j + 1)[f] * ty) * tx
-        });
-        for (s, &(f, t)) in shape.iter_mut().zip(&self.pos) {
-            *s *= g[f] * (1.0 - t) + g[f + 1] * t;
+        let at = |i: usize, j: usize| &self.filters[(i * ANGLES + j) * self.bins..][..self.bins];
+        let (a, b, c, d) = (at(i, j), at(i, j + 1), at(i + 1, j), at(i + 1, j + 1));
+        for (k, s) in shape.iter_mut().enumerate() {
+            *s *= (a[k] * (1.0 - ty) + b[k] * ty) * (1.0 - tx) + (c[k] * (1.0 - ty) + d[k] * ty) * tx;
         }
     }
 

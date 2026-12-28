@@ -45,6 +45,7 @@ impl PositionHost for DemoHost {
             PosParam::Azimuth => self.az = value,
             PosParam::Elevation => self.el = value,
             PosParam::Distance => self.dist = value,
+            PosParam::Width => {}
         }
     }
     fn begin_gesture(&mut self, param: PosParam) {
@@ -59,6 +60,7 @@ struct App {
     host: DemoHost,
     mode: ThemeMode,
     distance: bool,
+    locked: bool,
     head_tracking: bool,
     yaw: f32,
     animate: bool,
@@ -72,6 +74,7 @@ impl App {
             host: DemoHost::new(),
             mode,
             distance: true,
+            locked: false,
             head_tracking: false,
             yaw: 0.0,
             animate: false,
@@ -103,6 +106,7 @@ impl App {
             }
             ui.separator();
             ui.checkbox(&mut self.distance, "Distance");
+            ui.checkbox(&mut self.locked, "Lock distance");
             ui.checkbox(&mut self.head_tracking, "Head tracking");
             if self.head_tracking {
                 ui.add(egui::Slider::new(&mut self.yaw, -180.0..=180.0).suffix("°").text("yaw"));
@@ -147,6 +151,7 @@ impl App {
                 .clipping(level > 0.9)
                 .head_yaw(self.head_tracking.then_some(self.yaw))
                 .distance_enabled(self.distance)
+                .distance_locked(self.locked)
                 .size(side)
                 .show(ui);
             if let Some(i) = pad.selected_other {

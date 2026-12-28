@@ -11,15 +11,13 @@
 use std::mem::{size_of, zeroed};
 use std::num::NonZeroIsize;
 use std::ptr::{null, null_mut};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nice_plug::context::gui::{GuiContext, GuiContextInner};
-use nice_plug::context::PluginApi;
+use egui::{vec2, Rect};
+use nice_plug::context::gui::GuiContext;
 use nice_plug::editor::{Editor, EditorHandle, ParentWindowHandle};
-use nice_plug::params::internals::ParamPtr;
-use nice_plug::plugin::PluginState;
-use nice_plug::prelude::*;
+use spatializer_ui::{PositionPad, Tokens};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC,
@@ -32,53 +30,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
-use crate::editor::{create, EditorShared, HEIGHT, WIDTH};
+use crate::editor::tests::MockContext;
+use crate::editor::{create, EditorShared, Layout, HEIGHT, WIDTH};
+use crate::SpatializerParams;
 
 /// `MK_LBUTTON` lives behind another windows-sys feature; it is just this bit.
 const MK_LBUTTON: usize = 0x0001;
-use crate::SpatializerParams;
-
-/// Records what the editor asks the host to do.
-#[derive(Default)]
-struct MockContext {
-    events: Mutex<Vec<String>>,
-}
-
-impl MockContext {
-    fn push(&self, event: String) {
-        self.events.lock().unwrap().push(event);
-    }
-}
-
-impl GuiContextInner for MockContext {
-    fn plugin_api(&self) -> PluginApi {
-        PluginApi::Vst3
-    }
-
-    unsafe fn raw_begin_set_parameter(&self, param: ParamPtr) {
-        self.push(format!("begin {}", param.name()));
-    }
-
-    unsafe fn raw_set_parameter_normalized(&self, param: ParamPtr, normalized: f32) {
-        self.push(format!("set {} {normalized:.4}", param.name()));
-    }
-
-    unsafe fn raw_end_set_parameter(&self, param: ParamPtr) {
-        self.push(format!("end {}", param.name()));
-    }
-
-    fn get_state(&self) -> PluginState {
-        unimplemented!("the editor never reads plugin state")
-    }
-
-    fn set_state(&self, _state: PluginState) {
-        unimplemented!("the editor never writes plugin state")
-    }
-
-    fn request_restart(&self) {
-        unimplemented!("the editor never restarts the plugin")
-    }
-}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -133,7 +90,7 @@ fn editor_smoke() {
         let scale = GetDpiForWindow(parent) as f32 / 96.0;
         let params = Arc::new(SpatializerParams::default());
         let context = Arc::new(MockContext::default());
-        let editor = create(params, Arc::new(AtomicF32::new(0.25)), Arc::new(EditorShared::default())).unwrap();
+        let editor = create(params, Arc::new(EditorShared::default())).unwrap();
         let (w, h) = ((WIDTH as f32 * scale) as i32, (HEIGHT as f32 * scale) as i32);
         SetWindowPos(parent, null_mut(), 0, 0, w + 40, h + 80, SWP_NOMOVE | SWP_NOZORDER);
 
@@ -161,11 +118,14 @@ fn editor_smoke() {
             println!("saved {path}");
         }
 
-        // Click on the left edge of the disc: azimuth should become ~90° left. All three messages
+        // Click near the left edge of the disc: azimuth should become ~90° left. All three messages
         // are queued before pumping: the first move makes baseview call TrackMouseEvent, and since
         // the real cursor is elsewhere Windows answers with WM_MOUSELEAVE, which egui-baseview
         // treats as "pointer gone" and drops any button event after it.
-        let (x, y) = (68.0 * scale, 234.0 * scale);
+        let tokens = Tokens::dark();
+        let pad = Layout::new(Rect::from_min_size(egui::Pos2::ZERO, vec2(WIDTH as f32, HEIGHT as f32)), &tokens).pad;
+        let (disc, radius) = PositionPad::disc(&tokens, pad.min, pad.width());
+        let (x, y) = ((disc.x - 0.9 * radius) * scale, disc.y * scale);
         PostMessageW(child, WM_MOUSEMOVE, 0, point(x, y));
         PostMessageW(child, WM_LBUTTONDOWN, MK_LBUTTON, point(x, y));
         PostMessageW(child, WM_LBUTTONUP, 0, point(x, y));

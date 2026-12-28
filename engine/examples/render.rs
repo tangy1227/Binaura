@@ -7,12 +7,13 @@
 //!   az el dist width level head yaw pitch roll      position, width (deg), room level, head size
 //!   room=off|studio|living|chamber|hall  size=1 decay=1  doppler=1  mix=1 (mix mode)
 //!   consensus=1 contrast=1.3 ear=1                   HRTF options
-//!   gain=0 (dB)  tail=1.5 (s)  mono=1 (downmix)  block=512 (processing block size)
-//! OUT is 32-bit float stereo, latency-compensated and never normalised.
+//!   gain=0 (dB)  limit=1 (limiter)  tail=1.5 (s)  mono=1 (downmix)  block=512 (processing block size)
+//! OUT is 32-bit float stereo, latency-compensated and never normalised. Unlike in the plugin the limiter is off
+//! unless asked for, so that measurements see the engine alone.
 
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
-use spatializer_engine::{Engine, HrtfOptions, HrtfSet, RoomConfig, RoomKind, Settings};
+use spatializer_engine::{Engine, HrtfOptions, HrtfSet, Limiter, RoomConfig, RoomKind, Settings};
 
 fn read(path: &str, fs: f32) -> (Vec<Vec<f32>>, f32) {
     if path == "impulse" {
@@ -38,7 +39,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     assert!(args.len() >= 2, "usage: render IN.wav|impulse OUT.wav [key=value ...]");
     let opts: HashMap<&str, &str> = args[2..].iter().map(|a| a.split_once('=').expect("options look like key=value")).collect();
-    let known = "az el dist width level head yaw pitch roll room size decay doppler consensus contrast ear gain tail mono block fs mix";
+    let known = "az el dist width level head yaw pitch roll room size decay doppler consensus contrast ear gain limit tail mono block fs mix";
     for key in opts.keys() {
         assert!(known.split(' ').any(|k| k == *key), "unknown option {key}; known: {known}");
     }
@@ -75,7 +76,10 @@ fn main() {
     let built = started.elapsed();
     let mut engine = Engine::with_hrtf(fs, input.len(), Arc::new(set));
 
-    let (latency, block) = (engine.latency(), num("block", 512.0) as usize);
+    let mut limiter = (num("limit", 0.0) > 0.0).then(|| Limiter::new(fs));
+
+    let latency = engine.latency() + limiter.as_ref().map_or(0, Limiter::latency);
+    let block = num("block", 512.0) as usize;
     let total = length + latency + (num("tail", 1.5) * fs) as usize;
     input.iter_mut().for_each(|c| c.resize(total, 0.0));
     let (mut left, mut right) = (vec![0.0f32; total], vec![0.0f32; total]);
@@ -100,7 +104,12 @@ fn main() {
             mix: num("mix", 0.0) > 0.0,
         };
         let block: Vec<&[f32]> = input.iter().map(|c| &c[at..end]).collect();
-        engine.process(&settings, &block, &mut left[at..end], &mut right[at..end]);
+        let (left, right) = (&mut left[at..end], &mut right[at..end]);
+        engine.process(&settings, &block, left, right);
+        left.iter_mut().chain(right.iter_mut()).for_each(|s| *s *= gain);
+        if let Some(limiter) = &mut limiter {
+            limiter.process(true, left, right);
+        }
     }
     let took = started.elapsed().as_secs_f64();
 
@@ -108,9 +117,9 @@ fn main() {
     let mut out = hound::WavWriter::create(&args[1], spec).expect("cannot create output");
     let mut peak = 0.0f32;
     for (l, r) in left[latency..].iter().zip(&right[latency..]) {
-        for s in [l * gain, r * gain] {
+        for s in [l, r] {
             peak = peak.max(s.abs());
-            out.write_sample(s).unwrap();
+            out.write_sample(*s).unwrap();
         }
     }
     out.finalize().unwrap();

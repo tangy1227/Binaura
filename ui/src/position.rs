@@ -5,10 +5,11 @@
 //! never exposed to the user.
 //!
 //! Interaction (no typed entry anywhere):
-//! - drag: azimuth (and distance when enabled) follow the pointer;
+//! - drag: azimuth (and distance when enabled and not locked) follow the pointer;
+//! - drag the L or R marker of a stereo source: the angle between them;
 //! - click: place;
 //! - shift + drag: fine (1/10 speed, relative to the current value, no jump);
-//! - alt/option + drag: snap to 15° (azimuth/elevation) and 0.25 m (distance);
+//! - alt/option + drag: snap to 15° (angles) and 0.25 m, or 1 m further away (distance);
 //! - double-click or cmd/ctrl-click: reset to the parameter defaults;
 //! - wheel while hovering: nudge; shift makes the nudge fine;
 //! - arrow keys while hovering: 1° nudges (works standalone; hosts often eat key events).
@@ -18,7 +19,7 @@
 
 use std::f32::consts::{PI, TAU};
 
-use egui::{pos2, vec2, Align2, CornerRadius, CursorIcon, Id, Key, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2};
+use egui::{pos2, vec2, Align2, CornerRadius, CursorIcon, Id, Key, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, Vec2};
 
 use crate::tokens::Tokens;
 
@@ -27,6 +28,8 @@ pub enum PosParam {
     Azimuth,
     Elevation,
     Distance,
+    /// The angle between the two channels of a stereo source.
+    Width,
 }
 
 /// The widget's only link to the outside world. In the plugin this wraps `ParamSetter`;
@@ -38,6 +41,11 @@ pub trait PositionHost {
     fn elevation(&self) -> f32;
     /// Metres.
     fn distance(&self) -> f32;
+    /// Degrees between the left and the right channel, which sit half of it to either side of the azimuth.
+    /// `None` for a single source.
+    fn width(&self) -> Option<f32> {
+        None
+    }
     fn set(&mut self, param: PosParam, value: f32);
     /// Called once when a drag starts on `param` (host: `begin_set_parameter`).
     fn begin_gesture(&mut self, param: PosParam);
@@ -47,16 +55,33 @@ pub trait PositionHost {
         match param {
             PosParam::Azimuth | PosParam::Elevation => 0.0,
             PosParam::Distance => 1.0,
+            PosParam::Width => 60.0,
         }
     }
     /// (min, max) distance in metres; the pad's outer ring is `max`.
     fn distance_range(&self) -> (f32, f32) {
         (0.2, 3.0)
     }
+    /// Where a distance lies between the head (0) and the pad's outer ring (1). Has to rise steadily.
+    fn distance_to_fraction(&self, metres: f32) -> f32 {
+        let (min, max) = self.distance_range();
+        (metres - min) / (max - min)
+    }
+    /// The way back from [`Self::distance_to_fraction`].
+    fn fraction_to_distance(&self, fraction: f32) -> f32 {
+        let (min, max) = self.distance_range();
+        min + fraction * (max - min)
+    }
 }
 
 pub const SNAP_DEG: f32 = 15.0;
 pub const SNAP_DIST: f32 = 0.25;
+/// Distances from here on snap to whole metres.
+const FAR: f32 = 3.0;
+/// Angle between the channels at most.
+const MAX_WIDTH: f32 = 180.0;
+/// Candidates for the pad's distance rings, in metres.
+const RINGS: [f32; 8] = [0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0];
 pub const FINE_SCALE: f32 = 0.1;
 pub const WHEEL_DEG_PER_POINT: f32 = 0.05;
 /// Where the single ring sits when distance is not a parameter.
@@ -114,6 +139,27 @@ pub fn format_distance(d: f32) -> String {
     format!("{d:.2} m")
 }
 
+/// A position in words: "30° left · 10° up · 1.50 m". Ear height goes without saying.
+pub fn describe(azimuth: f32, elevation: f32, distance: Option<f32>) -> String {
+    let a = wrap_deg(azimuth);
+    let mut parts = vec![if a.abs() < 0.5 {
+        "Front".to_owned()
+    } else if a.abs() > 179.5 {
+        "Behind".to_owned()
+    } else {
+        format!("{:.0}° {}", a.abs(), if a > 0.0 { "left" } else { "right" })
+    }];
+    if elevation.abs() >= 0.5 {
+        parts.push(format!("{:.0}° {}", elevation.abs(), if elevation > 0.0 { "up" } else { "down" }));
+    }
+    parts.extend(distance.map(format_distance));
+    parts.join(" · ")
+}
+
+fn snap_distance(d: f32) -> f32 {
+    snap(d, if d < FAR { SNAP_DIST } else { 1.0 })
+}
+
 /// A source drawn for context (another object, or the same source on another track).
 #[derive(Clone, Debug)]
 pub struct SourceView {
@@ -127,12 +173,65 @@ pub struct SourceView {
     pub color_index: usize,
 }
 
+/// The room around the listener, drawn in the same scale as the sources.
+#[derive(Clone, Debug, Default)]
+pub struct RoomView {
+    /// Metres from the listener to the walls in front, on the left, behind and on the right.
+    pub walls: [f32; 4],
+    pub echoes: Vec<EchoView>,
+}
+
+/// A reflection, drawn where it seems to come from.
+#[derive(Clone, Copy, Debug)]
+pub struct EchoView {
+    pub azimuth: f32,
+    pub distance: f32,
+    /// 0…1: how strong it is next to the direct sound.
+    pub strength: f32,
+    /// 0…1: how loud the sound is that arrives from there right now.
+    pub level: f32,
+    pub color_index: usize,
+}
+
+/// What a drag on the pad has hold of.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Grab {
+    #[default]
+    Source,
+    /// The left (+1) or right (-1) marker of a stereo source.
+    Channel(f32),
+}
+
+/// Everything there is to see on the pad.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PadPart {
+    /// The dot in the middle of the source.
+    Source,
+    /// The marker of the left channel.
+    Left,
+    Right,
+    /// The arc between the two.
+    Spread,
+    Head,
+    /// One of the reflections.
+    Echo,
+    Walls,
+    /// The line of text below the disc.
+    Readout,
+    /// All the rest: a place for the source.
+    Floor,
+}
+
 #[derive(Clone, Copy, Default)]
 struct DragState {
+    grab: Grab,
     last_angle: f32,
-    last_radius: f32,
+    last_fraction: f32,
     az: f32,
-    dist: f32,
+    fraction: f32,
+    width: f32,
+    /// The distance was not locked when the drag began. What was begun has to be finished.
+    distance: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -147,6 +246,8 @@ pub struct PadResponse {
     pub changed: bool,
     /// The user clicked one of the `others`; the caller decides what selection means.
     pub selected_other: Option<usize>,
+    /// What the pointer is on, and a response that covers just that, to explain it.
+    pub pointed: Option<(PadPart, Response)>,
 }
 
 /// Top-down view: azimuth is the angle around the head, distance the radius.
@@ -154,14 +255,37 @@ pub struct PositionPad<'a> {
     id: Id,
     host: &'a mut dyn PositionHost,
     others: &'a [SourceView],
+    room: Option<&'a RoomView>,
     label: &'a str,
     level: f32,
+    channel_levels: [f32; 2],
     clipping: bool,
     head_yaw: Option<f32>,
     distance_enabled: bool,
+    distance_locked: bool,
     select_others: bool,
     color_index: usize,
     size: Option<f32>,
+}
+
+/// Screen geometry of the pad.
+#[derive(Clone, Copy)]
+struct Disc {
+    center: Pos2,
+    /// Of the outer ring.
+    radius: f32,
+    /// Where a source at the smallest distance is drawn, clear of the head.
+    inner: f32,
+}
+
+impl Disc {
+    fn radius_at(&self, fraction: f32) -> f32 {
+        self.inner + (self.radius - self.inner) * fraction.clamp(0.0, 1.0)
+    }
+
+    fn fraction_at(&self, radius: f32) -> f32 {
+        ((radius - self.inner) / (self.radius - self.inner)).clamp(0.0, 1.0)
+    }
 }
 
 impl<'a> PositionPad<'a> {
@@ -170,11 +294,14 @@ impl<'a> PositionPad<'a> {
             id: Id::new(id),
             host,
             others: &[],
+            room: None,
             label: "1",
             level: 0.0,
+            channel_levels: [0.0; 2],
             clipping: false,
             head_yaw: None,
             distance_enabled: false,
+            distance_locked: false,
             select_others: true,
             color_index: 0,
             size: None,
@@ -184,6 +311,12 @@ impl<'a> PositionPad<'a> {
     /// Other sources to draw as ghosts (selectable by click unless [`Self::select_others`] is off).
     pub fn others(mut self, others: &'a [SourceView]) -> Self {
         self.others = others;
+        self
+    }
+
+    /// Walls and reflections to draw behind the sources. Needs [`Self::distance_enabled`].
+    pub fn room(mut self, room: Option<&'a RoomView>) -> Self {
+        self.room = room;
         self
     }
 
@@ -199,12 +332,18 @@ impl<'a> PositionPad<'a> {
         self
     }
 
+    /// Meter arcs around the L and R markers, 0…1.
+    pub fn channel_levels(mut self, levels: [f32; 2]) -> Self {
+        self.channel_levels = levels;
+        self
+    }
+
     pub fn clipping(mut self, clipping: bool) -> Self {
         self.clipping = clipping;
         self
     }
 
-    /// Listener yaw in degrees (positive = turned left) when head-tracking is active.
+    /// Listener yaw in degrees (positive = turned left) when the head is turned.
     pub fn head_yaw(mut self, yaw: Option<f32>) -> Self {
         self.head_yaw = yaw;
         self
@@ -213,6 +352,12 @@ impl<'a> PositionPad<'a> {
     /// When false the dot is constrained to one ring and the radius is not a parameter.
     pub fn distance_enabled(mut self, enabled: bool) -> Self {
         self.distance_enabled = enabled;
+        self
+    }
+
+    /// When true the source stays on its ring: the pad shows the distance but changes only the direction.
+    pub fn distance_locked(mut self, locked: bool) -> Self {
+        self.distance_locked = locked;
         self
     }
 
@@ -234,85 +379,167 @@ impl<'a> PositionPad<'a> {
         self
     }
 
-    pub fn show(self, ui: &mut Ui) -> PadResponse {
-        let PositionPad { id, host, others, label, level, clipping, head_yaw, distance_enabled, select_others, color_index, size } = self;
-        let tokens = Tokens::get(ui.ctx());
-        let p = tokens.palette;
-        let st = tokens.strokes;
-        let ts = tokens.type_scale;
+    /// Centre and radius of the disc for a pad of this size whose top left corner is at `min`.
+    pub fn disc(tokens: &Tokens, min: Pos2, side: f32) -> (Pos2, f32) {
+        (min + Vec2::splat(0.5 * side), (0.5 * side - tokens.space(2.25)).max(1.0))
+    }
 
-        let side = size
+    pub fn show(mut self, ui: &mut Ui) -> PadResponse {
+        let tokens = Tokens::get(ui.ctx());
+        let side = self
+            .size
             .unwrap_or_else(|| {
                 let a = ui.available_size();
                 a.x.min(a.y)
             })
             .max(tokens.space(12.0));
         // The disc is square; a readout row sits underneath it so text never collides with the
-        // "B" label at small sizes.
-        let readout_h = tokens.space(2.2);
+        // label at the back at small sizes.
+        let readout_h = ElevationStrip::pad_readout_height(&tokens);
         let (full_rect, response) = ui.allocate_exact_size(vec2(side, side + readout_h), Sense::click_and_drag());
-        let rect = Rect::from_min_size(full_rect.min, vec2(side, side));
-        let c = rect.center();
-        let margin = tokens.space(2.5);
-        let radius = (side * 0.5 - margin).max(1.0);
-        let show_ring_labels = radius >= 110.0;
-        let (dmin, dmax) = host.distance_range();
-        // Display floor so a very near source never sits on top of the head glyph.
-        let min_px = tokens.space(1.4) + tokens.space(1.4) + tokens.space(0.6);
-        let dist_to_px = move |d: f32| {
-            if distance_enabled {
-                (radius * (d / dmax).clamp(0.0, 1.0)).max(min_px.min(radius))
-            } else {
-                radius * RING_FRACTION
-            }
-        };
-        let px_to_dist = move |r: f32| r / radius * dmax;
+        let (center, radius) = Self::disc(&tokens, full_rect.min, side);
+        let disc = Disc { center, radius, inner: tokens.space(3.6).min(0.5 * radius) };
 
+        let (changed, selected_other) = self.interact(ui, &response, &tokens, disc);
+        self.paint(ui, &response, &tokens, disc, full_rect);
+
+        let dragging = response.dragged();
+        let response = response.on_hover_cursor(if dragging { CursorIcon::Grabbing } else { CursorIcon::Grab });
+        let pointed = response.hover_pos().filter(|_| !dragging).map(|at| {
+            let (part, around) = self.part_at(&tokens, disc, full_rect, at);
+            if part == PadPart::Floor {
+                return (part, response.clone());
+            }
+            let own = ui.interact(around, self.id.with(part), Sense::hover());
+            if !own.hovered() {
+                // egui learns what is under the pointer from the picture before.
+                ui.ctx().request_repaint();
+            }
+            (part, own)
+        });
+        PadResponse { response, changed, selected_other, pointed }
+    }
+
+    /// What is at `pos` and the space it takes. L, R and the dot win exactly where a drag would take hold of them.
+    fn part_at(&self, tokens: &Tokens, disc: Disc, full_rect: Rect, pos: Pos2) -> (PadPart, Rect) {
+        let c = disc.center;
+        let circle = |part: PadPart, at: Pos2, r: f32| (at.distance(pos) <= r).then(|| (part, Rect::from_center_size(at, Vec2::splat(2.0 * r))));
+        let here = |part: PadPart, near: bool| near.then(|| (part, Rect::from_center_size(pos, Vec2::splat(tokens.space(1.5)))));
+        let source = self.place(disc, self.host.azimuth(), self.host.distance());
+        let channel = |[left, right]: [Pos2; 2]| match self.grab_at(tokens, disc, pos) {
+            Grab::Channel(side) if side > 0.0 => circle(PadPart::Left, left, tokens.space(1.6)),
+            Grab::Channel(_) => circle(PadPart::Right, right, tokens.space(1.6)),
+            Grab::Source => None,
+        };
+        let on_arc = |width: f32| {
+            let away = wrap_deg(dir_to_az(pos - c) - self.host.azimuth()).abs();
+            away <= 0.5 * width && (c.distance(pos) - c.distance(source)).abs() < tokens.space(0.6)
+        };
+        let echo = |room: &RoomView| {
+            let at = room.echoes.iter().map(|e| self.place(disc, e.azimuth, e.distance));
+            at.min_by(|a, b| a.distance(pos).total_cmp(&b.distance(pos))).and_then(|at| circle(PadPart::Echo, at, tokens.space(0.75)))
+        };
+        let on_wall = |room: &RoomView| {
+            let line = self.wall_line(disc, room.walls);
+            let ends = line.iter().zip(line.iter().cycle().skip(1));
+            here(PadPart::Walls, ends.map(|(a, b)| distance_to_segment(pos, *a, *b)).fold(f32::INFINITY, f32::min) < tokens.space(0.6))
+        };
+        let readout = full_rect.with_min_y(full_rect.bottom() - ElevationStrip::pad_readout_height(tokens));
+        let room = self.room.filter(|_| self.distance_enabled);
+        self.channels(disc)
+            .and_then(channel)
+            .or_else(|| circle(PadPart::Source, source, tokens.space(2.0)))
+            .or_else(|| circle(PadPart::Head, c, tokens.space(2.2)))
+            .or_else(|| room.and_then(echo))
+            .or_else(|| self.host.width().and_then(|width| here(PadPart::Spread, on_arc(width))))
+            .or_else(|| room.and_then(on_wall))
+            .or_else(|| readout.contains(pos).then_some((PadPart::Readout, readout)))
+            .unwrap_or((PadPart::Floor, full_rect))
+    }
+
+    fn place(&self, disc: Disc, azimuth: f32, distance: f32) -> Pos2 {
+        let r = if self.distance_enabled {
+            disc.radius_at(self.host.distance_to_fraction(distance))
+        } else {
+            disc.radius * RING_FRACTION
+        };
+        disc.center + az_to_dir(azimuth) * r
+    }
+
+    /// Left and right marker of a stereo source.
+    fn channels(&self, disc: Disc) -> Option<[Pos2; 2]> {
+        let half = 0.5 * self.host.width()?;
+        let (az, dist) = (self.host.azimuth(), self.host.distance());
+        Some([1.0, -1.0].map(|side| self.place(disc, az + side * half, dist)))
+    }
+
+    /// The marker under the pointer. The centre dot wins where they overlap.
+    fn grab_at(&self, tokens: &Tokens, disc: Disc, pos: Pos2) -> Grab {
+        let main = (self.place(disc, self.host.azimuth(), self.host.distance()) - pos).length();
+        let channels = self.channels(disc).map(|c| c.map(|p| (p - pos).length()));
+        match channels {
+            Some([l, r]) if l.min(r) < tokens.space(1.6) && l.min(r) < main => Grab::Channel(if l < r { 1.0 } else { -1.0 }),
+            _ => Grab::Source,
+        }
+    }
+
+    fn set_once(&mut self, param: PosParam, value: f32) {
+        self.host.begin_gesture(param);
+        self.host.set(param, value);
+        self.host.end_gesture(param);
+    }
+
+    /// What there is to change with a hold on `grab`.
+    fn params(grab: Grab, distance: bool) -> &'static [PosParam] {
+        match grab {
+            Grab::Channel(_) => &[PosParam::Width],
+            Grab::Source if distance => &[PosParam::Azimuth, PosParam::Distance],
+            Grab::Source => &[PosParam::Azimuth],
+        }
+    }
+
+    fn gesture(&mut self, state: &DragState, start: bool) {
+        for p in Self::params(state.grab, state.distance) {
+            if start {
+                self.host.begin_gesture(*p);
+            } else {
+                self.host.end_gesture(*p);
+            }
+        }
+    }
+
+    fn interact(&mut self, ui: &Ui, response: &Response, tokens: &Tokens, disc: Disc) -> (bool, Option<usize>) {
+        let id = self.id;
         let mods = ui.input(|i| i.modifiers);
-        let fine = mods.shift;
-        let snapping = mods.alt;
+        let (fine, snapping) = (mods.shift, mods.alt);
+        let (dmin, dmax) = self.host.distance_range();
+        let distance = self.distance_enabled && !self.distance_locked;
         let mut changed = false;
         let mut selected_other = None;
+        let polar = |pos: Pos2| (dir_to_az(pos - disc.center), disc.fraction_at((pos - disc.center).length()));
+        let grab = ui.input(|i| i.pointer.press_origin()).or(response.interact_pointer_pos());
+        let grab = grab.map_or(Grab::Source, |pos| self.grab_at(tokens, disc, pos));
 
-        let other_pos = |o: &SourceView| c + az_to_dir(o.azimuth) * dist_to_px(o.distance);
-        let hit_other = |pos: Pos2| {
-            if !select_others {
-                return None;
-            }
-            others.iter().position(|o| (other_pos(o) - pos).length() <= tokens.space(1.5))
-        };
-
-        // ---------------------------------------------------------------- interaction
         if response.double_clicked() || (response.clicked() && mods.command) {
-            for prm in [PosParam::Azimuth, PosParam::Distance] {
-                if prm == PosParam::Distance && !distance_enabled {
-                    continue;
-                }
-                let v = host.default_value(prm);
-                host.begin_gesture(prm);
-                host.set(prm, v);
-                host.end_gesture(prm);
+            for p in Self::params(grab, distance) {
+                self.set_once(*p, self.host.default_value(*p));
             }
             changed = true;
-        } else if response.clicked() {
+        } else if response.clicked() && grab == Grab::Source {
             if let Some(pos) = response.interact_pointer_pos() {
-                if let Some(i) = hit_other(pos) {
-                    selected_other = Some(i);
+                let other = self.others.iter().position(|o| (self.place(disc, o.azimuth, o.distance) - pos).length() <= tokens.space(1.5));
+                if other.is_some() && self.select_others {
+                    selected_other = other;
                 } else {
-                    let off = pos - c;
-                    let mut az = dir_to_az(off);
-                    let mut d = px_to_dist(off.length()).clamp(dmin, dmax);
+                    let (mut az, fraction) = polar(pos);
+                    let mut d = self.host.fraction_to_distance(fraction);
                     if snapping {
                         az = wrap_deg(snap(az, SNAP_DEG));
-                        d = snap(d, SNAP_DIST).clamp(dmin, dmax);
+                        d = snap_distance(d);
                     }
-                    host.begin_gesture(PosParam::Azimuth);
-                    host.set(PosParam::Azimuth, az);
-                    host.end_gesture(PosParam::Azimuth);
-                    if distance_enabled {
-                        host.begin_gesture(PosParam::Distance);
-                        host.set(PosParam::Distance, d);
-                        host.end_gesture(PosParam::Distance);
+                    self.set_once(PosParam::Azimuth, az);
+                    if distance {
+                        self.set_once(PosParam::Distance, d.clamp(dmin, dmax));
                     }
                     changed = true;
                 }
@@ -320,120 +547,129 @@ impl<'a> PositionPad<'a> {
         }
 
         if response.drag_started() {
-            host.begin_gesture(PosParam::Azimuth);
-            if distance_enabled {
-                host.begin_gesture(PosParam::Distance);
-            }
-            let off = response.interact_pointer_pos().unwrap_or(c) - c;
-            let state = DragState { last_angle: dir_to_az(off), last_radius: off.length(), az: host.azimuth(), dist: host.distance() };
+            let (last_angle, last_fraction) = polar(response.interact_pointer_pos().unwrap_or(disc.center));
+            let state = DragState {
+                grab,
+                last_angle,
+                last_fraction,
+                az: self.host.azimuth(),
+                fraction: self.host.distance_to_fraction(self.host.distance()),
+                width: self.host.width().unwrap_or(0.0),
+                distance,
+            };
+            self.gesture(&state, true);
             ui.data_mut(|d| d.insert_temp(id, state));
         }
-        if response.dragged() {
-            if let Some(pos) = response.interact_pointer_pos() {
-                let off = pos - c;
-                let ang = dir_to_az(off);
-                let rad = off.length();
-                let prev = ui
-                    .data(|d| d.get_temp::<DragState>(id))
-                    .unwrap_or(DragState { last_angle: ang, last_radius: rad, az: host.azimuth(), dist: host.distance() });
-                let az = if fine { wrap_deg(prev.az + FINE_SCALE * wrap_deg(ang - prev.last_angle)) } else { ang };
-                let dist = if fine {
-                    prev.dist + FINE_SCALE * (px_to_dist(rad) - px_to_dist(prev.last_radius))
-                } else {
-                    px_to_dist(rad)
+        let state = ui.data(|d| d.get_temp::<DragState>(id)).unwrap_or_default();
+        if let (true, Some(pos)) = (response.dragged(), response.interact_pointer_pos()) {
+            let (angle, fraction) = polar(pos);
+            let turned = wrap_deg(angle - state.last_angle);
+            let mut next = DragState { last_angle: angle, last_fraction: fraction, ..state };
+            match state.grab {
+                Grab::Channel(side) => {
+                    next.width = if fine {
+                        state.width + FINE_SCALE * 2.0 * side * turned
+                    } else {
+                        let away = side * wrap_deg(angle - self.host.azimuth());
+                        // Past the far end of the range rather than on the wrong side of the centre.
+                        if away < -90.0 { MAX_WIDTH } else { 2.0 * away }
+                    }
+                    .clamp(0.0, MAX_WIDTH);
+                    let width = if snapping { snap(next.width, SNAP_DEG) } else { next.width };
+                    if Some(width) != self.host.width() {
+                        self.host.set(PosParam::Width, width);
+                        changed = true;
+                    }
                 }
-                .clamp(dmin, dmax);
-                let (az_out, dist_out) = if snapping {
-                    (wrap_deg(snap(az, SNAP_DEG)), snap(dist, SNAP_DIST).clamp(dmin, dmax))
-                } else {
-                    (az, dist)
-                };
-                if az_out != host.azimuth() {
-                    host.set(PosParam::Azimuth, az_out);
-                    changed = true;
+                Grab::Source => {
+                    if fine {
+                        next.az = wrap_deg(state.az + FINE_SCALE * turned);
+                        next.fraction = (state.fraction + FINE_SCALE * (fraction - state.last_fraction)).clamp(0.0, 1.0);
+                    } else {
+                        (next.az, next.fraction) = (angle, fraction);
+                    }
+                    let (mut az, mut dist) = (next.az, self.host.fraction_to_distance(next.fraction));
+                    if snapping {
+                        (az, dist) = (wrap_deg(snap(az, SNAP_DEG)), snap_distance(dist));
+                    }
+                    if az != self.host.azimuth() {
+                        self.host.set(PosParam::Azimuth, az);
+                        changed = true;
+                    }
+                    let dist = dist.clamp(dmin, dmax);
+                    if state.distance && dist != self.host.distance() {
+                        self.host.set(PosParam::Distance, dist);
+                        changed = true;
+                    }
                 }
-                if distance_enabled && dist_out != host.distance() {
-                    host.set(PosParam::Distance, dist_out);
-                    changed = true;
-                }
-                ui.data_mut(|d| d.insert_temp(id, DragState { last_angle: ang, last_radius: rad, az, dist }));
             }
+            ui.data_mut(|d| d.insert_temp(id, next));
         }
         if response.drag_stopped() {
-            host.end_gesture(PosParam::Azimuth);
-            if distance_enabled {
-                host.end_gesture(PosParam::Distance);
-            }
+            self.gesture(&state, false);
         }
 
         if response.hovered() && !response.dragged() {
-            let dy = ui.input(|i| i.smooth_scroll_delta.y);
+            let dy = wheel(ui);
             let (left, right) = ui.input(|i| (i.key_pressed(Key::ArrowLeft), i.key_pressed(Key::ArrowRight)));
-            let mut delta = 0.0;
-            if dy != 0.0 {
-                delta += dy * WHEEL_DEG_PER_POINT * if fine { FINE_SCALE } else { 1.0 };
-            }
-            if left {
-                delta += if fine { 0.1 } else { 1.0 };
-            }
-            if right {
-                delta -= if fine { 0.1 } else { 1.0 };
-            }
+            let step = if fine { FINE_SCALE } else { 1.0 };
+            let delta = step * (dy * WHEEL_DEG_PER_POINT + left as i32 as f32 - right as i32 as f32);
             if delta != 0.0 {
-                let az = wrap_deg(host.azimuth() + delta);
-                host.begin_gesture(PosParam::Azimuth);
-                host.set(PosParam::Azimuth, az);
-                host.end_gesture(PosParam::Azimuth);
+                self.set_once(PosParam::Azimuth, wrap_deg(self.host.azimuth() + delta));
                 changed = true;
             }
         }
+        (changed, selected_other)
+    }
 
-        // ---------------------------------------------------------------- drawing
+    fn paint(&self, ui: &Ui, response: &Response, tokens: &Tokens, disc: Disc, full_rect: Rect) {
+        let p = tokens.palette;
+        let st = tokens.strokes;
+        let ts = tokens.type_scale;
+        let (c, radius) = (disc.center, disc.radius);
         let painter = ui.painter().with_clip_rect(full_rect);
         painter.circle(c, radius, p.surface, Stroke::new(st.thin, p.surface_alt));
 
-        if distance_enabled {
-            for k in 1..=3 {
-                let d = dmax * k as f32 / 3.0;
-                let r = dist_to_px(d);
-                if k < 3 {
+        let room = self.room.filter(|_| self.distance_enabled);
+        if let Some(room) = room {
+            painter.add(Shape::convex_polygon(self.wall_line(disc, room.walls), p.bg.gamma_multiply(0.6), Stroke::new(st.thin, p.ink_muted.gamma_multiply(0.55))));
+        }
+
+        if self.distance_enabled {
+            // From the outside in, leaving out rings that would crowd the label of the last one.
+            let (dmin, dmax) = self.host.distance_range();
+            let mut last = radius + tokens.space(3.5);
+            for d in [dmax].into_iter().chain(RINGS.into_iter().rev().filter(|d| *d > dmin && *d < dmax)) {
+                let r = disc.radius_at(self.host.distance_to_fraction(d));
+                if last - r < tokens.space(3.25) {
+                    continue;
+                }
+                last = r;
+                if d < dmax {
                     painter.circle_stroke(c, r, Stroke::new(st.hairline, p.surface_alt));
                 }
-                if show_ring_labels {
-                    let lp = c + az_to_dir(-135.0) * r;
-                    painter.text(lp + vec2(tokens.space(0.4), tokens.space(0.2)), Align2::LEFT_TOP, format!("{d:.0} m"), tokens.font(ts.caption), p.ink_muted);
-                }
+                let at = c + az_to_dir(-135.0) * r;
+                painter.text(at + vec2(3.0, 1.0), Align2::LEFT_TOP, format!("{d} m"), tokens.font(ts.caption * 0.9), p.ink_muted);
             }
         } else {
             painter.circle_stroke(c, radius * RING_FRACTION, Stroke::new(st.thin, p.surface_alt));
         }
 
-        for (az, txt) in [(0.0, "F"), (90.0, "L"), (-90.0, "R"), (180.0, "B")] {
+        for (az, text, align) in [(0.0, "Front", Align2::CENTER_BOTTOM), (90.0, "L", Align2::RIGHT_CENTER), (-90.0, "R", Align2::LEFT_CENTER), (180.0, "Back", Align2::CENTER_TOP)] {
             let dir = az_to_dir(az);
-            painter.line_segment([c + dir * (radius - tokens.space(1.0)), c + dir * radius], Stroke::new(st.thin, p.ink_muted));
-            painter.text(c + dir * (radius + margin * 0.55), Align2::CENTER_CENTER, txt, tokens.font(ts.caption), p.ink_muted);
-        }
-        for az in [45.0, 135.0, -45.0, -135.0] {
-            let dir = az_to_dir(az);
-            painter.line_segment([c + dir * (radius - tokens.space(0.5)), c + dir * radius], Stroke::new(st.hairline, p.ink_muted));
+            painter.line_segment([c + dir * (radius - tokens.space(0.75)), c + dir * radius], Stroke::new(st.thin, p.ink_muted));
+            painter.text(c + dir * (radius + 4.0), align, text, tokens.font(ts.caption * 0.9), p.ink_muted);
         }
 
-        // listener head, rotated by the tracked yaw when present
-        let yaw = head_yaw.unwrap_or(0.0);
-        let hr = tokens.space(1.4);
-        painter.circle(c, hr, p.surface_alt, Stroke::new(st.regular, p.ink));
-        let nose = az_to_dir(yaw);
-        painter.line_segment([c + nose * hr, c + nose * (hr + tokens.space(0.8))], Stroke::new(st.regular, p.ink));
-        for ear in [90.0, -90.0] {
-            let d = az_to_dir(yaw + ear);
-            painter.line_segment([c + d * hr * 0.8, c + d * (hr + tokens.space(0.35))], Stroke::new(st.regular, p.ink));
-        }
-        if head_yaw.is_some() {
-            painter.circle_stroke(c, hr + tokens.space(0.6), Stroke::new(st.hairline, p.accent_soft));
+        for echo in room.iter().flat_map(|r| &r.echoes) {
+            let colour = tokens.source_color(echo.color_index);
+            let r = 1.5 + 2.5 * echo.strength;
+            let lit = echo.strength * echo.level;
+            painter.circle(self.place(disc, echo.azimuth, echo.distance), r, colour.gamma_multiply(0.75 * lit), Stroke::new(st.hairline, colour.gamma_multiply(0.15 + 0.35 * echo.strength + 0.4 * lit)));
         }
 
-        for o in others {
-            let pos = other_pos(o);
+        for o in self.others {
+            let pos = self.place(disc, o.azimuth, o.distance);
             let col = tokens.source_color(o.color_index);
             let r = tokens.space(1.1);
             painter.line_segment([c, pos], Stroke::new(st.hairline, col.gamma_multiply(0.35)));
@@ -442,13 +678,39 @@ impl<'a> PositionPad<'a> {
             painter.text(pos, Align2::CENTER_CENTER, &o.label, tokens.font(ts.caption * 0.9), p.bg);
         }
 
-        let az = host.azimuth();
-        let el = host.elevation();
-        let dist = host.distance();
-        let pos = c + az_to_dir(az) * dist_to_px(dist);
-        let col = tokens.source_color(color_index);
-        let r_dot = tokens.space(1.4);
+        let (az, el, dist) = (self.host.azimuth(), self.host.elevation(), self.host.distance());
+        let pos = self.place(disc, az, dist);
+        let col = tokens.source_color(self.color_index);
+        let hover = response.hover_pos().filter(|_| !response.dragged()).map(|at| self.grab_at(tokens, disc, at));
+        let held = response.dragged().then(|| ui.data(|d| d.get_temp::<DragState>(self.id)).unwrap_or_default().grab);
+        let touched = held.or(hover);
+
         painter.line_segment([c, pos], Stroke::new(st.thin, p.accent_soft));
+        if self.distance_enabled && self.distance_locked {
+            // The rail it runs on.
+            painter.circle_stroke(c, (pos - c).length(), Stroke::new(st.thin, p.accent_soft));
+        }
+        if let (Some(channels), Some(width)) = (self.channels(disc), self.host.width()) {
+            // The spread between the channels, at the distance of the source.
+            let r = (pos - c).length();
+            let steps = (width / 4.0).ceil().max(1.0) as usize;
+            let arc: Vec<Pos2> = (0..=steps).map(|n| c + az_to_dir(az + width * (n as f32 / steps as f32 - 0.5)) * r).collect();
+            painter.add(Shape::line(arc, Stroke::new(st.regular, p.accent_soft)));
+            for (n, (at, label)) in channels.into_iter().zip(["L", "R"]).enumerate() {
+                let col = tokens.source_color(n + 1);
+                let r = tokens.space(1.15);
+                level_arc(&painter, at, r + tokens.space(0.45), self.channel_levels[n], Stroke::new(st.regular, col));
+                if touched == Some(Grab::Channel(if n == 0 { 1.0 } else { -1.0 })) {
+                    painter.circle_stroke(at, r + tokens.space(1.0), Stroke::new(st.thin, col.gamma_multiply(0.5)));
+                }
+                painter.circle(at, r, col, Stroke::new(st.thin, p.bg));
+                painter.text(at, Align2::CENTER_CENTER, label, tokens.font(ts.caption), p.bg);
+            }
+        }
+
+        head(&painter, tokens, c, self.head_yaw);
+
+        let r_dot = tokens.space(1.4);
         if el.abs() > 0.5 {
             let len = tokens.space(2.5) * (el.abs() / 90.0);
             let dir = if el > 0.0 { vec2(0.0, -1.0) } else { vec2(0.0, 1.0) };
@@ -456,33 +718,59 @@ impl<'a> PositionPad<'a> {
             painter.line_segment([pos + dir * r_dot, tip], Stroke::new(st.regular, col));
             painter.circle_filled(tip, st.regular, col);
         }
-        level_arc(&painter, pos, r_dot + tokens.space(0.6), level, Stroke::new(st.bold, col));
-        if response.hovered() || response.dragged() {
+        level_arc(&painter, pos, r_dot + tokens.space(0.6), self.level, Stroke::new(st.bold, col));
+        if touched == Some(Grab::Source) {
             painter.circle_stroke(pos, r_dot + tokens.space(1.3), Stroke::new(st.thin, p.accent_soft));
         }
-        painter.circle(pos, r_dot, col, Stroke::new(if clipping { st.bold } else { st.thin }, if clipping { p.danger } else { p.bg }));
-        painter.text(pos, Align2::CENTER_CENTER, label, tokens.font(ts.caption), p.bg);
+        painter.circle(pos, r_dot, col, Stroke::new(if self.clipping { st.bold } else { st.thin }, if self.clipping { p.danger } else { p.bg }));
+        painter.text(pos, Align2::CENTER_CENTER, self.label, tokens.font(ts.caption), p.bg);
 
-        let readout = if distance_enabled {
-            format!("{}   {}   {}", format_azimuth(az), format_elevation(el), format_distance(dist))
-        } else {
-            format!("{}   {}", format_azimuth(az), format_elevation(el))
-        };
-        let readout_pos = pos2(full_rect.left() + margin * 0.4, full_rect.bottom() - readout_h * 0.5);
-        painter.text(readout_pos, Align2::LEFT_CENTER, readout, tokens.mono(ts.caption), p.ink);
-        if side > 320.0 && response.hovered() && !response.dragged() {
-            painter.text(
-                pos2(full_rect.right() - margin * 0.4, full_rect.bottom() - readout_h * 0.5),
-                Align2::RIGHT_CENTER,
-                "shift fine · alt snap · dbl-click reset",
-                tokens.font(ts.caption),
-                p.ink_muted,
-            );
+        let mut readout = describe(az, el, self.distance_enabled.then_some(dist));
+        if let Some(width) = self.host.width() {
+            readout = format!("{readout} · {width:.0}° wide");
         }
+        painter.text(full_rect.left_bottom() - vec2(0.0, 1.0), Align2::LEFT_BOTTOM, readout, tokens.font(ts.label), p.ink);
+    }
 
-        let dragging = response.dragged();
-        let response = response.on_hover_cursor(if dragging { CursorIcon::Grabbing } else { CursorIcon::Grab });
-        PadResponse { response, changed, selected_other }
+    /// The walls in the pad's scale. Straight walls bend, because distances are compressed towards the rim.
+    fn wall_line(&self, disc: Disc, [front, left, back, right]: [f32; 4]) -> Vec<Pos2> {
+        const STEPS: usize = 24;
+        let corners = [[front, left], [-back, left], [-back, -right], [front, -right]];
+        (0..4 * STEPS)
+            .map(|n| {
+                let (a, b, t) = (corners[n / STEPS], corners[(n / STEPS + 1) % 4], (n % STEPS) as f32 / STEPS as f32);
+                [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+            })
+            .map(|[x, y]| self.place(disc, y.atan2(x).to_degrees(), x.hypot(y)))
+            .collect()
+    }
+}
+
+fn distance_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let along = b - a;
+    let t = ((p - a).dot(along) / along.length_sq().max(1e-6)).clamp(0.0, 1.0);
+    p.distance(a + t * along)
+}
+
+/// Points the wheel has turned. With Shift, which means "fine" here, egui reports it as horizontal scrolling.
+pub fn wheel(ui: &Ui) -> f32 {
+    ui.input(|i| if i.modifiers.shift { i.smooth_scroll_delta.x + i.smooth_scroll_delta.y } else { i.smooth_scroll_delta.y })
+}
+
+/// The listener from above, nose first, turned by the tracked yaw when present.
+fn head(painter: &Painter, tokens: &Tokens, c: Pos2, turned: Option<f32>) {
+    let (p, st) = (tokens.palette, tokens.strokes);
+    let yaw = turned.unwrap_or(0.0);
+    let r = tokens.space(1.4);
+    let outline = Stroke::new(st.thin, p.ink);
+    let at = |az: f32, r: f32| c + az_to_dir(yaw + az) * r;
+    painter.add(Shape::convex_polygon(vec![at(20.0, r), at(0.0, r + tokens.space(0.75)), at(-20.0, r)], p.surface_alt, outline));
+    for ear in [90.0, -90.0] {
+        painter.add(Shape::convex_polygon(vec![at(ear - 16.0, r), at(ear - 12.0, r + 3.0), at(ear + 12.0, r + 3.0), at(ear + 16.0, r)], p.surface_alt, outline));
+    }
+    painter.circle(c, r, p.surface_alt, outline);
+    if turned.is_some() {
+        painter.circle_stroke(c, r + tokens.space(0.9), Stroke::new(st.hairline, p.accent_soft));
     }
 }
 
@@ -582,7 +870,7 @@ impl<'a> ElevationStrip<'a> {
             host.end_gesture(PosParam::Elevation);
         }
         if response.hovered() && !response.dragged() {
-            let dy = ui.input(|i| i.smooth_scroll_delta.y);
+            let dy = wheel(ui);
             let (up, down) = ui.input(|i| (i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown)));
             let mut delta = 0.0;
             if dy != 0.0 {
@@ -611,8 +899,8 @@ impl<'a> ElevationStrip<'a> {
             let len = if el % 90.0 == 0.0 { tokens.space(0.8) } else { tokens.space(0.4) };
             painter.line_segment([pos2(track.left() - len, y), pos2(track.left(), y)], Stroke::new(st.hairline, p.ink_muted));
         }
-        for (el, txt) in [(90.0, "+90"), (0.0, "0"), (-90.0, "−90")] {
-            painter.text(pos2(track.left() - tokens.space(1.1), y_of(el)), Align2::RIGHT_CENTER, txt, tokens.font(ts.caption), p.ink_muted);
+        for (el, txt) in [(90.0, "+90°"), (0.0, "0°"), (-90.0, "−90°")] {
+            painter.text(pos2(track.left() - tokens.space(1.1), y_of(el)), Align2::RIGHT_CENTER, txt, tokens.font(ts.caption * 0.9), p.ink_muted);
         }
 
         let el = host.elevation();
@@ -680,6 +968,13 @@ mod tests {
         assert_eq!(snap(37.0, SNAP_DEG), 30.0);
         assert_eq!(snap(38.0, SNAP_DEG), 45.0);
         assert_eq!(snap(1.1, SNAP_DIST), 1.0);
+    }
+
+    #[test]
+    fn distances_to_a_line_end_at_its_ends() {
+        let far = |x: f32, y: f32| distance_to_segment(pos2(x, y), pos2(0.0, 0.0), pos2(10.0, 0.0));
+        assert_eq!([far(5.0, 3.0), far(13.0, 4.0), far(-3.0, -4.0)], [3.0, 5.0, 5.0]);
+        assert_eq!(distance_to_segment(pos2(3.0, 4.0), Pos2::ZERO, Pos2::ZERO), 5.0);
     }
 
     #[test]

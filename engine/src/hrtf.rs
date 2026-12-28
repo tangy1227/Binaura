@@ -12,18 +12,18 @@ use realfft::RealFftPlanner;
 static ASSET: &[u8] = include_bytes!("../assets/hrtf.bin");
 
 /// Rate and FFT size at which the asset is processed, independent of the host rate.
-const ASSET_FS: f32 = 48_000.0;
+pub(crate) const ASSET_FS: f32 = 48_000.0;
 const N: usize = 512;
-const BINS: usize = N / 2 + 1;
+pub(crate) const BINS: usize = N / 2 + 1;
 /// FFT size for the minimum-phase computation; larger than `N` to keep cepstral aliasing down.
 const NC: usize = 2048;
 /// Room left in front of the earliest arrival, in samples at 48 kHz. Fractional delays and level changes
 /// ring slightly ahead of the onset; without this headroom that ringing wraps around to the end of the
-/// filter and is heard as distortion. It also lets `itd_scale` push the nearer ear ahead.
-const HEADROOM: usize = 24;
-/// Length of a finished, delay-aligned response at 48 kHz, including the headroom. With the longest
-/// interaural delay it must stay below three quarters of the FFT (192 samples).
-const TAPS: usize = 148;
+/// filter and is heard as distortion.
+const HEADROOM: usize = 32;
+/// Length of a finished, delay-aligned response at 48 kHz, including the headroom. Its end is faded out, so
+/// even with the longest interaural delay next to nothing lies beyond three quarters of the FFT (192 samples).
+const TAPS: usize = 156;
 /// Bins of the largest supported FFT (768 kHz).
 const MAX_BINS: usize = 2049;
 /// Largest gain that makes up for cancellation between neighbouring grid points.
@@ -114,7 +114,7 @@ impl Asset {
     }
 }
 
-fn smoothstep(x: f32) -> f32 {
+pub(crate) fn smoothstep(x: f32) -> f32 {
     let x = x.clamp(0.0, 1.0);
     x * x * (3.0 - 2.0 * x)
 }
@@ -165,7 +165,6 @@ impl HrtfSet {
 
         let mut planner = RealFftPlanner::<f32>::new();
         let fwd = planner.plan_fft_forward(N);
-        let inv = planner.plan_fft_inverse(N);
 
         // Measured spectra and their levels.
         let mut h = vec![Complex32::default(); dirs * 2 * BINS];
@@ -249,8 +248,7 @@ impl HrtfSet {
         // by both ears at low ones, so it cannot alter the interaural time difference.
         let mut phase = MinPhase::new(&mut planner);
         let share: Vec<f32> = (0..BINS).map(|k| log_ramp(hz(k), 1500.0, 4000.0)).collect();
-        let long = planner.plan_fft_forward(4096);
-        let (mut long_time, mut long_spec) = (long.make_input_vec(), long.make_output_vec());
+        let mut fitter = Fitter::new(&mut planner);
         let bins = fft_len / 2 + 1;
         assert!(bins <= MAX_BINS, "unsupported FFT length {fft_len}");
         let mut spectra = vec![Complex32::default(); dirs * 2 * bins];
@@ -259,26 +257,14 @@ impl HrtfSet {
         let (top, slope) = (23_500f32.min(0.499 * fs), 3500f32.min(0.075 * fs));
         // Limit a filter to its share of the FFT and read its spectrum on the host's frequency grid. Reading
         // it at f * scale is the same as physically scaling the ear.
+        let window: Vec<f32> = (0..TAPS)
+            .map(|t| (((TAPS - 1 - t) as f32 / 23.0).min((t + 1) as f32 / 8.0).min(1.0) * PI / 2.0).sin().powi(2))
+            .collect();
         let mut finish = |spec: &mut [Complex32], scale: f32, out: &mut [Complex32]| {
-            spec[0].im = 0.0;
-            spec[BINS - 1].im = 0.0;
-            inv.process(spec, &mut time).unwrap();
-            long_time.fill(0.0);
-            for (t, x) in time[..TAPS].iter().enumerate() {
-                let fade = ((TAPS - 1 - t) as f32 / 23.0).min((t + 1) as f32 / 8.0).min(1.0) * PI / 2.0;
-                long_time[t] = x / N as f32 * fade.sin().powi(2);
-            }
-            long.process(&mut long_time, &mut long_spec).unwrap();
+            let step = fs / fft_len as f32 * scale;
+            fitter.run(spec, &window, step, out);
             for (k, o) in out.iter_mut().enumerate() {
-                let f = k as f32 * fs / fft_len as f32 * scale;
-                let x = f / ASSET_FS * 4096.0;
-                let edge = 1.0 - smoothstep((f - top) / slope + 1.0);
-                *o = if edge > 0.0 {
-                    let i = x as usize;
-                    (long_spec[i] * (1.0 - x.fract()) + long_spec[i + 1] * x.fract()) * edge
-                } else {
-                    Complex32::default()
-                };
+                *o = *o * (1.0 - smoothstep((k as f32 * step - top) / slope + 1.0));
             }
         };
         let shift = -2.0 * PI * (HEADROOM - a.pre) as f32 / N as f32;
@@ -343,7 +329,7 @@ impl HrtfSet {
 
     /// Like [`HrtfSet::filter`] for mix mode: a source keeps its tone wherever it is, and left and right can
     /// be added up. Only the left/right part of `dir` matters. Allocation-free.
-    pub fn filter_mix(&self, dir: [f32; 3], itd_scale: f32, shape: [&[f32]; 2], out: &mut [Vec<Complex32>; 2]) {
+    pub fn filter_mix(&self, dir: [f32; 3], itd_scale: f32, shape: [&[Complex32]; 2], out: &mut [Vec<Complex32>; 2]) {
         let side = dir[1].clamp(-1.0, 1.0);
         let x = ((side.asin().to_degrees() + 90.0) / 5.0).clamp(0.0, (CONES - 1) as f32 - 1e-3);
         let (c, t) = (x as usize, x.fract());
@@ -381,9 +367,9 @@ impl HrtfSet {
 
     /// Filters for a source in direction `dir` (unit vector: x front, y left, z up).
     ///
-    /// `itd_scale` stretches the interaural delay, `shape` is a real gain per bin for each ear.
+    /// `itd_scale` stretches the interaural delay, `shape` is a second filter for each ear, multiplied in.
     /// Allocation-free.
-    pub fn filter(&self, dir: [f32; 3], itd_scale: f32, shape: [&[f32]; 2], out: &mut [Vec<Complex32>; 2]) {
+    pub fn filter(&self, dir: [f32; 3], itd_scale: f32, shape: [&[Complex32]; 2], out: &mut [Vec<Complex32>; 2]) {
         let az = dir[1].atan2(dir[0]).to_degrees();
         let el = dir[2].clamp(-1.0, 1.0).asin().to_degrees();
         let x = (az.rem_euclid(360.0) / 360.0 * self.n_az as f32).min(self.n_az as f32 - 1e-3);
@@ -399,8 +385,9 @@ impl HrtfSet {
             tau[0] += w * self.delay[i * 2];
             tau[1] += w * self.delay[i * 2 + 1];
         }
-        let (mid, half) = (0.5 * (tau[0] + tau[1]), 0.5 * (tau[0] - tau[1]) * itd_scale);
-        let tau = [mid + half, mid - half];
+        // To change the delay between the ears, always move one of them back: there is no room in front.
+        let more = (tau[0] - tau[1]) * (itd_scale - 1.0);
+        let tau = [tau[0] + more.max(0.0), tau[1] - more.min(0.0)];
 
         for e in 0..2 {
             let s: [&[Complex32]; 4] = std::array::from_fn(|n| &self.spectra[(idx[n] * 2 + e) * self.bins..][..self.bins]);
@@ -425,7 +412,7 @@ impl HrtfSet {
                         }
                     }
                 }
-                *o = blend(k) * rot * (sum / weight * shape[e][k]);
+                *o = blend(k) * rot * shape[e][k] * (sum / weight);
                 rot *= turn;
             }
             out[e][0].im = 0.0;
@@ -434,8 +421,42 @@ impl HrtfSet {
     }
 }
 
+/// Limits a filter to its share of the FFT and reads its spectrum on the host's frequency grid.
+pub(crate) struct Fitter {
+    inv: std::sync::Arc<dyn realfft::ComplexToReal<f32>>,
+    long: std::sync::Arc<dyn realfft::RealToComplex<f32>>,
+    time: Vec<f32>,
+    long_time: Vec<f32>,
+    long_spec: Vec<Complex32>,
+}
+
+impl Fitter {
+    pub fn new(p: &mut RealFftPlanner<f32>) -> Self {
+        let (inv, long) = (p.plan_fft_inverse(N), p.plan_fft_forward(4096));
+        Self { time: inv.make_output_vec(), long_time: long.make_input_vec(), long_spec: long.make_output_vec(), inv, long }
+    }
+
+    /// `spec` has `BINS` values up to 24 kHz and is overwritten. `window` weights the response sample by
+    /// sample; what lies behind it is dropped. The bins of `out` are `step` Hz apart.
+    pub fn run(&mut self, spec: &mut [Complex32], window: &[f32], step: f32, out: &mut [Complex32]) {
+        spec[0].im = 0.0;
+        spec[BINS - 1].im = 0.0;
+        self.inv.process(spec, &mut self.time).unwrap();
+        self.long_time.fill(0.0);
+        for ((l, t), w) in self.long_time.iter_mut().zip(&self.time).zip(window) {
+            *l = t / N as f32 * w;
+        }
+        self.long.process(&mut self.long_time, &mut self.long_spec).unwrap();
+        for (k, o) in out.iter_mut().enumerate() {
+            let x = (k as f32 * step / ASSET_FS * 4096.0).min(2048.0 - 1e-3);
+            let i = x as usize;
+            *o = self.long_spec[i] * (1.0 - x.fract()) + self.long_spec[i + 1] * x.fract();
+        }
+    }
+}
+
 /// Phase of the minimum-phase filter with a given log magnitude, via the real cepstrum.
-struct MinPhase {
+pub(crate) struct MinPhase {
     fwd: std::sync::Arc<dyn realfft::RealToComplex<f32>>,
     inv: std::sync::Arc<dyn realfft::ComplexToReal<f32>>,
     spec: Vec<Complex32>,
@@ -443,12 +464,12 @@ struct MinPhase {
 }
 
 impl MinPhase {
-    fn new(p: &mut RealFftPlanner<f32>) -> Self {
+    pub fn new(p: &mut RealFftPlanner<f32>) -> Self {
         let (fwd, inv) = (p.plan_fft_forward(NC), p.plan_fft_inverse(NC));
         Self { spec: fwd.make_output_vec(), cep: fwd.make_input_vec(), fwd, inv }
     }
 
-    fn compute(&mut self, ln_mag: &[f32], phase: &mut [f32]) {
+    pub fn compute(&mut self, ln_mag: &[f32], phase: &mut [f32]) {
         const UP: usize = NC / N;
         for (k, s) in self.spec.iter_mut().enumerate() {
             let (i, t) = (k / UP, (k % UP) as f32 / UP as f32);

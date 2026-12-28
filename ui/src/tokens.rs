@@ -33,6 +33,8 @@ pub struct Palette {
     pub accent: Color32,
     /// Translucent accent for leader lines, arcs, hover rings.
     pub accent_soft: Color32,
+    /// The sound itself: scope, meters. Never used for something that can be dragged.
+    pub signal: Color32,
     /// Warnings (near the edge of the rendered space).
     pub warn: Color32,
     /// Clipping and errors.
@@ -90,6 +92,7 @@ impl Tokens {
                 ink_muted: Color32::from_rgb(0x8a, 0x90, 0x99),
                 accent: Color32::from_rgb(0xff, 0xb4, 0x54),
                 accent_soft: Color32::from_rgba_unmultiplied(0xff, 0xb4, 0x54, 0x60),
+                signal: Color32::from_rgb(0x7f, 0xe3, 0xd0),
                 warn: Color32::from_rgb(0xf5, 0xc4, 0x51),
                 danger: Color32::from_rgb(0xff, 0x5c, 0x5c),
                 sources: [
@@ -119,6 +122,7 @@ impl Tokens {
             ink_muted: Color32::from_rgb(0x6b, 0x72, 0x80),
             accent: Color32::from_rgb(0xd9, 0x77, 0x06),
             accent_soft: Color32::from_rgba_unmultiplied(0xd9, 0x77, 0x06, 0x60),
+            signal: Color32::from_rgb(0x00, 0x83, 0x7a),
             warn: Color32::from_rgb(0xb4, 0x83, 0x00),
             danger: Color32::from_rgb(0xd3, 0x2f, 0x2f),
             sources: [

@@ -21,8 +21,9 @@ A real-time **binaural spatializer audio plugin** written in Rust using the [nic
 # Bundle the VST3 + CLAP plugin (uses nice-plug's xtask; alias defined in .cargo/config.toml)
 cargo xtask bundle ase-project --release      # output under target/bundled/
 
-cargo test -p spatializer-engine              # physics, cues, real-time safety (a few seconds)
-cargo test --lib                              # plugin parameters and migration of old sessions
+cargo test -p spatializer-engine              # physics, cues, limiter, real-time safety (a few seconds)
+cargo test --lib                              # parameters, old sessions, the whole window with a simulated mouse
+cargo test -p spatializer-ui --lib            # what the scope measures, geometry of the pad
 cargo test -p spatializer-engine rooms_decay  # a single test by name
 
 # Render a file offline through the engine; all options are listed at the top of the example
@@ -48,14 +49,17 @@ The `sofa_read.py` helper (`pip install sofar`) just inspects a SOFA file's IR/p
 
 Workspace members: the plugin (root), `engine/` (all signal processing, no plugin dependencies), `ui/` (egui widgets and design tokens for the window, see `UI.md`; talks to the outside only through the `PositionHost` trait) and `xtask/`.
 
-**Plugin (`src/`)** is a thin wrapper. `params.rs` declares the parameters and converts them to engine settings. `lib.rs` feeds audio to the engine, rebuilds the HRTF filters in a background task when *Ears*, *Cue Contrast* or *Ear Size* change, feeds the window's level meter, and translates sessions saved by versions 0.1 and 0.2 (`filter_state`). Parameter `#[id]` strings are stored in sessions: never change them.
+**Plugin (`src/`)** is a thin wrapper. `params.rs` declares the parameters and converts them to engine settings. `lib.rs` feeds audio to the engine, rebuilds the HRTF filters in a background task when *Ears*, *Cue Contrast* or *Ear Size* change, hands the signal to the window while that is open (`tap.rs`, lock-free), and translates sessions saved by versions 0.1 and 0.2 (`filter_state`). Parameter `#[id]` strings are stored in sessions: never change them.
 
-**Window (`src/editor.rs`)** is a `NiceEguiApp` hosted by **nice-plug-egui 0.5.1**, which uses the same egui 0.36 as the widget crate. The host can resize it, down to 480×340; the size is kept while the plugin is loaded but not saved with the session. It draws the `ui` crate's `PositionPad` (azimuth; the L/R dots show where each channel lands) and `ElevationStrip`, Width and Gain sliders and a level meter. Every change goes through `ParamSetter` begin/set/end. Key capture is off so host shortcuts (space bar) keep working. It does not show the other parameters yet (distance, room, ears, mix mode, ...): those are only in the host's parameter list.
+**Window (`src/editor.rs`)** is a `NiceEguiApp` hosted by **nice-plug-egui 0.5.1**, which uses the same egui 0.36 as the widget crate. 880×560 by default; the host can resize it, down to 700×460. The size is kept while the plugin is loaded but not saved with the session. All 20 parameters are in it: the `ui` crate's `PositionPad` (angle = azimuth, radius = distance, L/R markers = stereo width, walls and reflections from the engine's `RoomMap`) and `ElevationStrip`, the controls along the bottom (`controls.rs`), the ears and head behind the *Listener* button, and the A/B switch in the header (the parameter *Bypass*). The padlock next to *Distance* (`distance_lock`, saved with the session but no parameter) makes the pad leave the distance alone. On the right the scope, correlation, meters and the limiter's bar of `ui/src/scope.rs` show what is heard. All explanations are in `src/help.rs`: a short hint, or everything with *Help* on; a control without one fails `every_control_is_explained`. `Layout` decides where everything goes. Every change goes through `ParamSetter` begin/set/end. Key capture is off so host shortcuts (space bar) keep working. See section 4e of `UI.md`.
 
 **Engine (`engine/src/`)**, in signal order:
 1. `engine.rs`: smooths the controls, works out where each arrival comes from (direct sound, 24 reflections, 16 directions of reverberation; per input channel) and convolves them all in one overlap-save loop with a fixed hop (64 samples at 48 kHz) that is independent of the host's block size.
 2. `delay.rs`: delay lines with fractional reads. `room.rs`: image sources, wall losses, source directivity. `late.rs`: feedback delay network.
 3. `hrtf.rs`: builds the filter set from the embedded `assets/hrtf.bin` (about 0.1 s, never on the audio thread) and interpolates it per direction (allocation-free). `nearfield.rs`: level changes for close sources. `filter_mix` is the direct sound's filter in *Mix Mode* (trial, off by default): tone kept, mono-safe, no front/back or height; the room then gets a feed with less bass.
+4. Back in `engine.rs`: one gain for direct sound and room (`CLOSEST`) keeps close sources below the input's level. It follows from distance and head only, never from how loud a direction is by itself.
+5. `limiter.rs`: a true-peak limiter with look-ahead, at −1 dBTP. The plugin runs it after *Gain*, not the engine; `render` has it as `limit=1`. It delays the sound whether it is on or not.
+6. `bypass.rs`: the raw input for A/B and for the host's bypass, delayed by the latency of engine and limiter, with a short fade. Also run by the plugin. The scope and meters come after it.
 
 Conventions: azimuth is positive to the **left**, x front, y left, z up; angles in degrees at the interface.
 
@@ -71,7 +75,8 @@ These files are **not** referenced by any `mod` declaration, so they are exclude
 
 ## Known issues / gotchas (read before changing DSP code)
 
-- **Filters must stay short.** A filter's response, including anything before its onset, must fit in three quarters of the FFT. What does not fit wraps around and is heard as distortion that depends on the position within the hop. This is why room colour is a recursive `Shelf` and why the interpolation make-up gain is smoothed over frequency.
+- **Filters must stay short.** A filter's response, including anything before its onset, must fit in three quarters of the FFT. What does not fit wraps around and is heard as distortion that depends on the position within the hop. This is why room colour is a recursive `Shelf` and why the interpolation make-up gain is smoothed over frequency. **Never multiply a filter by a bare gain per frequency:** without phase, half of its response lies before the onset. That was audible as a buzz at close range until 2026-12-27. Give it minimum phase first (`MinPhase` and `Fitter` in `hrtf.rs`, as `nearfield.rs` does), and test it at every distance, not only at 1 m.
+- **Test with finished music as well.** It has no headroom, unlike the clips in `audio/`. Anything that raises the level by a few dB clips it.
 - **`clap-validator` 0.4.1 reports no failures** (34 passed, 10 skipped). The five it reported until 2026-12 came from nih-plug.
 - **nice-plug has no maintainer** (its README, 2026-12-18), so its versions are pinned exactly and fixes have to be made here. Open bugs that could matter: on Linux a VST3 window can kill the background thread while it opens (issue 110) or open blank in REAPER (issue 95, fixed in nice-plug-egui 0.6.0, which needs egui 0.37); in FL Studio a window can freeze (issue 109, `fix_frame` below is the reported cure).
 - **`cargo update` can break `cargo xtask`** on Rust 1.96: `cargo-platform` 0.3.5 needs 1.97. Go back with `cargo update -p cargo-platform --precise 0.3.3`.
