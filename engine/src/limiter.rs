@@ -57,8 +57,7 @@ pub struct Limiter {
 
 impl Limiter {
     pub fn new(fs: f32) -> Self {
-        let glide = (GLIDE * fs).ceil().max(1.0) as usize;
-        let delay = glide - 1 + TAPS / 2;
+        let (glide, delay) = (Self::glide_len(fs), Self::latency_at(fs));
         let span = glide + 1 + (REST * fs) as usize;
         let per_sample = |seconds: f32| 1.0 - (-1.0 / (seconds * fs) as f64).exp();
         Self {
@@ -81,6 +80,15 @@ impl Limiter {
     /// Samples by which the output is late, whether the limiter is on or not.
     pub fn latency(&self) -> usize {
         self.delay
+    }
+
+    /// [`Limiter::latency`] at any sample rate. Nothing else changes it.
+    pub fn latency_at(fs: f32) -> usize {
+        Self::glide_len(fs) - 1 + TAPS / 2
+    }
+
+    fn glide_len(fs: f32) -> usize {
+        (GLIDE * fs).ceil().max(1.0) as usize
     }
 
     /// Forget all audio.

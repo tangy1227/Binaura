@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A real-time **binaural spatializer audio plugin** written in Rust using the [nice-plug](https://codeberg.org/RustAudio/nice-plug) framework (the community fork of nih-plug, which the plugin used until 2026-12). It places a mono or stereo input at a 3D position around the listener's head, inside a simulated room, for headphones. A stereo input becomes two sources, left at `azimuth + width/2` and right at `azimuth − width/2`. Builds as a **VST3 + CLAP** plugin with an egui window. Originally a Georgia Tech "Audio Software Engineering" (ASE) course group project.
+A real-time **binaural spatializer audio plugin** written in Rust using the [nice-plug](https://codeberg.org/RustAudio/nice-plug) framework (the community fork of nih-plug, which the plugin used until 2026-12). It places a mono or stereo input at a 3D position around the listener's head, inside a simulated room, for headphones. A stereo input becomes two sources, left at `azimuth + width/2` and right at `azimuth − width/2`. Builds as a **VST3 + CLAP** plugin with an egui window, on a Mac also as an **Audio Unit** (for Logic and GarageBand). Originally a Georgia Tech "Audio Software Engineering" (ASE) course group project.
 
 `SPATIALIZER.md` explains the algorithm, the measurements behind it and its limits. `AUDIT.md` describes the original version, which no longer exists in the code.
 
@@ -15,11 +15,14 @@ A real-time **binaural spatializer audio plugin** written in Rust using the [nic
 
 ## Build / run / test
 
-**Prerequisites:** just a Rust toolchain (edition 2021, a recent stable: `sofar` 0.3 needs let-chains). **No C toolchain is needed.** (If a CMake error ever appears, check that `sofar` hasn't been pinned back to 0.1.x, which wrapped the C `libmysofa`.)
+**Prerequisites:** a Rust toolchain (edition 2021, a recent stable: `sofar` 0.3 needs let-chains). On a Mac also Apple's command line tools (`xcode-select --install`), because `clap-wrapper`, which makes the Audio Unit, is C++. Windows needs nothing else. (If a CMake error ever appears, check that `sofar` hasn't been pinned back to 0.1.x, which wrapped the C `libmysofa`.)
 
 ```shell
-# Bundle the VST3 + CLAP plugin (uses nice-plug's xtask; alias defined in .cargo/config.toml)
+# Bundle the VST3 + CLAP plugin (uses nice-plug's xtask; alias defined in .cargo/config.toml), on a Mac also the
+# Audio Unit (xtask/src/audio_unit.rs)
 cargo xtask bundle ase-project --release      # output under target/bundled/
+# For Apple silicon and Intel Macs at once; needs `rustup target add x86_64-apple-darwin aarch64-apple-darwin`
+cargo xtask bundle-universal ase-project --release
 
 cargo test -p spatializer-engine              # physics, cues, limiter, real-time safety (a few seconds)
 cargo test --lib                              # parameters, old sessions, the whole window with a simulated mouse
@@ -43,13 +46,20 @@ Note: `cargo run` without an example does **not** work on `main`: the crate is a
 
 The `sofa_read.py` helper (`pip install sofar`) just inspects a SOFA file's IR/position array shapes; it is not part of the build.
 
-**Installing for a DAW:** copy `target/bundled/ase-project.vst3` (a folder) to `C:\Program Files\Common Files\VST3\` and/or `ase-project.clap` to `...\Common Files\CLAP\`. Close the DAW first — a loaded plugin DLL is locked. On macOS the folders are `~/Library/Audio/Plug-Ins/VST3/` and `~/Library/Audio/Plug-Ins/CLAP/`.
+**Installing for a DAW:** copy `target/bundled/ase-project.vst3` (a folder) to `C:\Program Files\Common Files\VST3\` and/or `ase-project.clap` to `...\Common Files\CLAP\`. Close the DAW first — a loaded plugin DLL is locked. On macOS the folders are `~/Library/Audio/Plug-Ins/VST3/`, `.../CLAP/` and, for `ase-project.component`, `.../Components/`. The bundles are only signed ad hoc: fine for copying with `scp`, but a downloaded copy is blocked by macOS until it is signed and notarized.
+
+**Checking it for DAWs:** besides `cargo test`, the last full check (2026-12-28; Mac, and the Windows version for Intel/AMD and for ARM under Wine) used
+- `auval -strict -v aufx Spat Gtas` for an installed Audio Unit. It must run in the logged-in desktop session, not over SSH. macOS remembers an Audio Unit's `Info.plist` by its version number.
+- [pluginval](https://github.com/Tracktion/pluginval) with `--strictness-level 10`, for the VST3 and the Audio Unit. Faults between threads only show with many repetitions in several processes (`--repeat`, `--skip-gui-tests`). Under Wine its window test never ends: its own window code waits for a function that Wine lacks.
+- Steinberg's `validator` (one failure is expected: 1 234 567.8 Hz is refused) and `clap-validator`.
 
 ## Architecture
 
 Workspace members: the plugin (root), `engine/` (all signal processing, no plugin dependencies), `ui/` (egui widgets and design tokens for the window, see `UI.md`; talks to the outside only through the `PositionHost` trait) and `xtask/`.
 
-**Plugin (`src/`)** is a thin wrapper. `params.rs` declares the parameters and converts them to engine settings. `lib.rs` feeds audio to the engine, rebuilds the HRTF filters in a background task when *Ears*, *Cue Contrast* or *Ear Size* change, hands the signal to the window while that is open (`tap.rs`, lock-free), and translates sessions saved by versions 0.1 and 0.2 (`filter_state`). Parameter `#[id]` strings are stored in sessions: never change them.
+**Plugin (`src/`)** is a thin wrapper. `params.rs` declares the parameters and converts them to engine settings. `lib.rs` feeds audio to the engine and gets new HRTF filters when *Ears*, *Cue Contrast* or *Ear Size* change (`filters.rs`, one thread per instance; the start and an export wait for them, playing does not), hands the signal to the window while that is open (`tap.rs`, lock-free), and translates sessions saved by versions 0.1 and 0.2 (`filter_state`). Parameter `#[id]` strings are stored in sessions: never change them.
+
+**Formats.** The VST3 comes from nice-plug's macro. `clap_entry.rs` replaces its CLAP macro, because a host has to be able to ask for mono and has to hear the latency before the start. The Audio Unit is the CLAP behind `clap-wrapper`, in the same library; `audio_unit.rs` corrects three faults of that converter (tail, main thread, a deadlock) and explains them. Its type `aufx`, subtype `Spat` and manufacturer `Gtas` (`xtask/src/audio_unit.rs`) are stored in Logic's projects: never change them. Pro Tools (AAX) is not supported.
 
 **Window (`src/editor.rs`)** is a `NiceEguiApp` hosted by **nice-plug-egui 0.5.1**, which uses the same egui 0.36 as the widget crate. 880×560 by default; the host can resize it, down to 700×460. The size is kept while the plugin is loaded but not saved with the session. All 20 parameters are in it: the `ui` crate's `PositionPad` (angle = azimuth, radius = distance, L/R markers = stereo width, walls and reflections from the engine's `RoomMap`) and `ElevationStrip`, the controls along the bottom (`controls.rs`), the ears and head behind the *Listener* button, and the A/B switch in the header (the parameter *Bypass*). The padlock next to *Distance* (`distance_lock`, saved with the session but no parameter) makes the pad leave the distance alone. On the right the scope, correlation, meters and the limiter's bar of `ui/src/scope.rs` show what is heard. All explanations are in `src/help.rs`: a short hint, or everything with *Help* on; a control without one fails `every_control_is_explained`. `Layout` decides where everything goes. Every change goes through `ParamSetter` begin/set/end. Key capture is off so host shortcuts (space bar) keep working. See section 4e of `UI.md`.
 
@@ -77,9 +87,12 @@ These files are **not** referenced by any `mod` declaration, so they are exclude
 
 - **Filters must stay short.** A filter's response, including anything before its onset, must fit in three quarters of the FFT. What does not fit wraps around and is heard as distortion that depends on the position within the hop. This is why room colour is a recursive `Shelf` and why the interpolation make-up gain is smoothed over frequency. **Never multiply a filter by a bare gain per frequency:** without phase, half of its response lies before the onset. That was audible as a buzz at close range until 2026-12-27. Give it minimum phase first (`MinPhase` and `Fitter` in `hrtf.rs`, as `nearfield.rs` does), and test it at every distance, not only at 1 m.
 - **Test with finished music as well.** It has no headroom, unlike the clips in `audio/`. Anything that raises the level by a few dB clips it.
-- **`clap-validator` 0.4.1 reports no failures** (34 passed, 10 skipped). The five it reported until 2026-12 came from nih-plug.
+- **`clap-validator` 0.4.1 reports no failures** (35 passed, 9 skipped; on Windows 34 and 10). The five it reported until 2026-12 came from nih-plug.
+- **Do not use nice-plug's background tasks** (`BackgroundTask`, `execute_background`). In 0.4.2 all instances share one thread, which ends for good if an instance is deleted while its work is in the queue; deleting the last one then aborts the host. Likewise do not trust `process_mode`: in VST3 it is the previous one. `Pace` in `filters.rs` recognises an export by its speed.
+- **Presets in the window** (nice-plug's `set_state`) would need a change in `audio_unit.rs`: its `rescan` assumes that new values only come from a session the host loads.
+- **Windows links the C runtime statically** (`.cargo/config.toml`). Without that the plugin does not load on computers without Microsoft's runtime.
 - **nice-plug has no maintainer** (its README, 2026-12-18), so its versions are pinned exactly and fixes have to be made here. Open bugs that could matter: on Linux a VST3 window can kill the background thread while it opens (issue 110) or open blank in REAPER (issue 95, fixed in nice-plug-egui 0.6.0, which needs egui 0.37); in FL Studio a window can freeze (issue 109, `fix_frame` below is the reported cure).
 - **`cargo update` can break `cargo xtask`** on Rust 1.96: `cargo-platform` 0.3.5 needs 1.97. Go back with `cargo update -p cargo-platform --precise 0.3.3`.
-- **Editor size on Windows:** the host's frame starts at 100 %, and nice-plug 0.4.2 drops the window's request for the monitor's scale (its pull request 96, not merged), which would cut off part of the window. `SpatializerApp::fix_frame` asks again once the window is open. That was checked on macOS with a frame of the wrong size, not yet on Windows. With OpenGL, baseview follows the *process* DPI awareness.
+- **Editor size on Windows:** the host's frame starts at 100 %, and nice-plug 0.4.2 drops the window's request for the monitor's scale (its pull request 96, not merged), which would cut off part of the window. `SpatializerApp::fix_frame` asks again once the window is open. Checked under Wine at 100, 125, 150 and 200 % in six kinds of host (without it the window is cut off there), not yet on real Windows. With OpenGL, baseview follows the *process* DPI awareness.
 - **Placeholder metadata:** `URL` is a rickroll and `EMAIL`/`VENDOR` are stubs in the `Plugin` impl.
 - Several entries in the root `Cargo.toml` (`hrtf`, `cpal`, `criterion`, `rand`, `ringbuf`, ...) are unused; `sofar` is only used by the examples.

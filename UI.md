@@ -291,8 +291,8 @@ can resize the window; the size is kept while the plugin is loaded, but not save
   at 125 % scaling: the editor fills exactly the frame size reported to the host, and a click on the
   pad reaches the host as one `begin`/`set`/`end` with the expected azimuth.
 - The nice-plug version was checked on macOS with a one-off VST3 host: opening, a click, host
-  automation, resizing, closing and reopening. For Windows, including `editor_smoke`, it was compiled
-  but not run.
+  automation, resizing, closing and reopening. On Windows it was run on 2026-12-28, under Wine: see the end
+  of section 4e.
 - On Windows nice-plug opens the host's frame at 100 % and loses the request for the monitor's scale.
   `SpatializerApp::fix_frame` repeats that request by changing the size by one pixel and back.
 
@@ -389,7 +389,9 @@ never waits and never allocates. The window sleeps when nothing sounds and nothi
 - In a VST3 test host on macOS: the new window changed neither the sound nor saved sessions (byte-identical; the
   level and the limiter came later); clicks, automation, resizing and reopening work. Ten seconds of playing took 2.0 to 2.4 s of CPU time, test host
   included: 0.25 to 0.35 s more than with the smaller window before it. In silence there is no difference.
-- Not checked: any real DAW, and Windows beyond compiling (including `editor_smoke`).
+- On Windows, under Wine: `editor_smoke` at 100, 125, 150 and 200 %, and a test host that opens the window twice, clicks
+  and resizes it, in six kinds of host (DPI aware or not, telling the plugin the scale or not).
+- Not checked: any real DAW with this window, and real Windows.
 
 ### Gaps
 

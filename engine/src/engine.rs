@@ -332,7 +332,12 @@ impl Engine {
 
     /// Delay from input to the first arrival at the nearer ear, in samples.
     pub fn latency(&self) -> usize {
-        self.hop + (MIN_DELAY + HrtfSet::pre_delay(self.fs)).round() as usize
+        Self::latency_at(self.fs)
+    }
+
+    /// [`Engine::latency`] at any sample rate. Nothing else changes it.
+    pub fn latency_at(fs: f32) -> usize {
+        Self::hop_len(fs) + (MIN_DELAY + HrtfSet::pre_delay(fs)).round() as usize
     }
 
     /// Longest time the output keeps sounding after the input stops, in samples.

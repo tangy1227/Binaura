@@ -1,2 +1,6 @@
 [alias]
 xtask = "run --package xtask --release --"
+
+# Without this, the plugin needs the Visual C++ runtime, and a Windows PC that lacks it cannot load the plugin.
+[target.'cfg(windows)']
+rustflags = ["-C", "target-feature=+crt-static"]

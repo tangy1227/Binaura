@@ -1,27 +1,36 @@
 //! VST3/CLAP plugin around [`spatializer_engine`]. All signal processing lives in that crate, the window in
 //! [`editor`].
 
+#[cfg(target_os = "macos")]
+mod audio_unit;
+mod clap_entry;
 mod controls;
 mod editor;
 #[cfg(all(test, windows))]
 mod editor_smoke;
+mod filters;
 mod help;
 mod params;
 mod tap;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use nice_plug::plugin::ParamValue;
 use nice_plug::prelude::*;
 use nice_plug_egui::EguiEditor;
-use parking_lot::Mutex;
-use spatializer_engine::{Bypass, Engine, HrtfOptions, HrtfSet, Limiter};
+use spatializer_engine::{Bypass, Engine, Limiter};
 
 use editor::{EditorShared, SpatializerApp};
+use filters::{FilterThread, HrtfKey, Pace};
 use params::SpatializerParams;
 
 /// Samples handed to the engine at a time; host blocks may have any length.
 const CHUNK: usize = 256;
+
+/// How long the start may wait for the right filters. Then the sound has to begin, even on a computer so busy that they
+/// are not ready. The tests are not about that, although they may keep it busy themselves.
+const START_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 3 });
 
 /// Level of this engine relative to versions 0.1 and 0.2 at 1 m without a room: -2.3 dB on average over four
 /// signals and six directions, and within 1.4 dB of that for each of them.
@@ -33,9 +42,10 @@ struct Spatializer {
     input: [[f32; CHUNK]; 2],
     /// What the filters in use were built for.
     loaded: HrtfKey,
-    /// A background task is computing new filters.
-    building: bool,
-    exchange: Arc<Mutex<Exchange>>,
+    filters: FilterThread,
+    pace: Pace,
+    /// No sound yet since the last reset.
+    starting: bool,
     editor: Arc<EditorShared>,
 }
 
@@ -46,16 +56,17 @@ struct Chain {
     bypass: Bypass,
 }
 
+/// Samples by which the sound comes out late at this sample rate, whatever the settings.
+fn latency(sample_rate: f32) -> usize {
+    Engine::latency_at(sample_rate) + Limiter::latency_at(sample_rate)
+}
+
 impl Chain {
     fn new(key: HrtfKey, channels: usize) -> Self {
-        let engine = Engine::with_hrtf(key.sample_rate, channels, build(key));
+        let engine = Engine::with_hrtf(key.sample_rate, channels, key.build());
         let limiter = Limiter::new(key.sample_rate);
-        let bypass = Bypass::new(key.sample_rate, engine.latency() + limiter.latency());
+        let bypass = Bypass::new(key.sample_rate, latency(key.sample_rate));
         Self { engine, limiter, bypass }
-    }
-
-    fn latency(&self) -> usize {
-        self.engine.latency() + self.limiter.latency()
     }
 
     fn reset(&mut self) {
@@ -65,38 +76,17 @@ impl Chain {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Default)]
-struct HrtfKey {
-    sample_rate: f32,
-    options: HrtfOptions,
-}
-
-/// Where the background thread leaves new filters and collects old ones, so that the audio thread neither
-/// allocates nor frees memory.
-#[derive(Default)]
-struct Exchange {
-    fresh: Option<(HrtfKey, Arc<HrtfSet>)>,
-    retired: Option<Arc<HrtfSet>>,
-}
-
-enum Task {
-    Build(HrtfKey),
-    FreeRetired,
-}
-
-fn build(key: HrtfKey) -> Arc<HrtfSet> {
-    Arc::new(HrtfSet::build(key.sample_rate, Engine::fft_len(key.sample_rate), &key.options))
-}
-
 impl Default for Spatializer {
     fn default() -> Self {
+        let params = Arc::new(SpatializerParams::default());
         Self {
-            params: Arc::new(SpatializerParams::default()),
+            filters: FilterThread::new(params.clone()),
+            params,
             chain: None,
             input: [[0.0; CHUNK]; 2],
             loaded: HrtfKey::default(),
-            building: false,
-            exchange: Arc::default(),
+            pace: Pace::new(),
+            starting: true,
             editor: Arc::default(),
         }
     }
@@ -128,22 +118,7 @@ impl Plugin for Spatializer {
 
     type Editor = EguiEditor<SpatializerApp>;
     type SysExMessage = ();
-    type BackgroundTask = Task;
-
-    fn task_executor(&mut self) -> TaskExecutor<Self> {
-        let exchange = self.exchange.clone();
-        Box::new(move |task| match task {
-            Task::Build(key) => {
-                let set = build(key);
-                exchange.lock().fresh = Some((key, set));
-            }
-            Task::FreeRetired => {
-                // Take it out first: the lock must not be held while freeing.
-                let retired = exchange.lock().retired.take();
-                drop(retired);
-            }
-        })
-    }
+    type BackgroundTask = (); // See `filters` for why this is not used.
 
     fn params(&self) -> Arc<dyn Params> {
         self.params.clone()
@@ -194,10 +169,9 @@ impl Plugin for Spatializer {
         if key != self.loaded || self.chain.as_ref().map(|c| c.engine.channels()) != Some(channels) {
             self.chain = Some(Chain::new(key, channels));
             self.loaded = key;
+            self.filters.starts_with(key);
         }
-        if let Some(chain) = &self.chain {
-            context.set_latency_samples(chain.latency() as u32);
-        }
+        context.set_latency_samples(latency(config.sample_rate) as u32);
         self.editor.set_mono_input(channels == 1);
         self.editor.tap.set_rate(config.sample_rate);
         true
@@ -207,40 +181,40 @@ impl Plugin for Spatializer {
         if let Some(chain) = &mut self.chain {
             chain.reset();
         }
+        self.starting = true;
+        self.pace = Pace::new();
     }
 
     fn process(
         &mut self,
         buffer: &mut Buffer,
         _aux: &mut AuxiliaryBuffers,
-        context: &mut impl ProcessContext<Self>,
+        _context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
         let Some(Chain { engine, limiter, bypass }) = &mut self.chain else {
             return ProcessStatus::Error("processing before initialization");
         };
 
-        if self.building {
-            // Never wait: if the other side holds the lock, the filters can come with the next block.
-            if let Some(mut slots) = self.exchange.try_lock() {
-                if slots.retired.is_none() {
-                    if let Some((key, set)) = slots.fresh.take() {
-                        self.building = false;
-                        // The sample rate may have changed since the task was started.
-                        slots.retired = Some(if key.sample_rate == self.loaded.sample_rate {
-                            self.loaded = key;
-                            engine.set_hrtf(set)
-                        } else {
-                            set
-                        });
-                        context.execute_background(Task::FreeRetired);
-                    }
-                }
+        // New filters come in while the old ones play on. Two cases have to wait for them: the start, when settings
+        // may just have been loaded, and an export, which would be seconds further on by the time they are ready.
+        let spare = self.pace.advance(buffer.samples() as f64 / self.loaded.sample_rate as f64);
+        let patience = if self.starting { START_PATIENCE } else { spare };
+        self.starting = false;
+        let until = Instant::now() + patience;
+        // While somebody keeps turning a knob the filters never catch up. One set may be lying ready and one be in the
+        // making, but the third is from after this began.
+        let mut sets = 0;
+        while sets < 3 && self.loaded.options != self.params.hrtf_options() {
+            let loaded = &mut self.loaded;
+            let collected = self.filters.collect(|key, set| {
+                *loaded = key;
+                engine.set_hrtf(set)
+            });
+            if collected {
+                sets += 1;
+            } else if patience.is_zero() || !self.filters.wait(until) {
+                break;
             }
-        }
-        let wanted = HrtfKey { options: self.params.hrtf_options(), ..self.loaded };
-        if wanted != self.loaded && !self.building {
-            self.building = true;
-            context.execute_background(Task::Build(wanted));
         }
 
         let settings = self.params.settings();
@@ -298,14 +272,161 @@ impl Vst3Plugin for Spatializer {
         &[Vst3SubCategory::Fx, Vst3SubCategory::Tools];
 }
 
-nice_export_clap!(Spatializer);
 nice_export_vst3!(Spatializer);
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::params::{parse_azimuth, parse_elevation};
+    use nice_plug::context::{process::SendEventError, PluginApi};
+    use spatializer_engine::HrtfOptions;
     use spatializer_ui::{format_azimuth, format_elevation};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Stands in for the host's side of a process call.
+    struct Host(Transport);
+
+    impl ActivateContext<Spatializer> for Host {
+        fn plugin_api(&self) -> PluginApi {
+            PluginApi::Vst3
+        }
+        fn execute(&self, _task: ()) {}
+        fn set_latency_samples(&self, _samples: u32) {}
+        fn set_current_voice_capacity(&self, _capacity: u32) {}
+    }
+
+    impl ProcessContext<Spatializer> for Host {
+        fn plugin_api(&self) -> PluginApi {
+            PluginApi::Vst3
+        }
+        fn execute_background(&self, _task: ()) {
+            panic!("see `filters` for why this must not be used");
+        }
+        fn execute_gui(&self, _task: ()) {}
+        fn transport(&self) -> &Transport {
+            &self.0
+        }
+        fn next_event(&mut self) -> Option<PluginNoteEvent<Spatializer>> {
+            None
+        }
+        fn try_send_event(
+            &mut self,
+            _event: PluginNoteEvent<Spatializer>,
+        ) -> Result<(), (PluginNoteEvent<Spatializer>, SendEventError)> {
+            Ok(())
+        }
+        fn set_latency_samples(&self, _samples: u32) {}
+        fn request_restart(&self) {}
+        fn set_current_voice_capacity(&self, _capacity: u32) {}
+    }
+
+    const RATE: f32 = 48_000.0;
+
+    fn activate(plugin: &mut Spatializer) {
+        let config = BufferConfig {
+            sample_rate: RATE,
+            min_buffer_size: None,
+            max_buffer_size: 512,
+            process_mode: ProcessMode::Realtime,
+        };
+        for (_, param, _) in plugin.params.param_map() {
+            unsafe { param._internal_update_smoother(RATE, true) };
+        }
+        let mut host = Host(Transport::new(RATE));
+        assert!(plugin.activate(&Spatializer::AUDIO_IO_LAYOUTS[0], &config, &mut host));
+        plugin.reset();
+    }
+
+    fn set(plugin: &Spatializer, id: &str, normalized: f32) {
+        set_in(&plugin.params, id, normalized);
+    }
+
+    fn set_in(params: &SpatializerParams, id: &str, normalized: f32) {
+        let param = params.param_map().into_iter().find(|p| p.0 == id).unwrap().1;
+        unsafe {
+            param._internal_set_normalized_value(normalized);
+            param._internal_update_smoother(RATE, true);
+        }
+    }
+
+    /// Sends blocks of a repeating noise through as fast as possible, which is what an export does.
+    fn export(plugin: &mut Spatializer, blocks: usize) -> Vec<f32> {
+        let mut seed = 1u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1 << 24) as f32 * 0.2 - 0.1
+        };
+        let input: [Vec<f32>; 2] = std::array::from_fn(|_| (0..512).map(|_| noise()).collect());
+        let mut heard = vec![];
+        for _ in 0..blocks {
+            let [mut left, mut right] = input.clone();
+            let mut buffer = Buffer::default();
+            unsafe { buffer.set_slices(512, |slices| *slices = vec![&mut left, &mut right]) };
+            let mut aux = AuxiliaryBuffers { inputs: &mut [], outputs: &mut [] };
+            plugin.process(&mut buffer, &mut aux, &mut Host(Transport::new(RATE)));
+            heard.extend(left.into_iter().chain(right));
+        }
+        assert!(heard.iter().all(|v| v.is_finite()) && heard.iter().any(|v| v.abs() > 0.01));
+        heard
+    }
+
+    /// Hosts load the settings of a session before or after they start the plugin.
+    #[test]
+    fn a_session_sounds_right_from_the_first_sample() {
+        let settings = [("ears", 1.0), ("contrast", 0.1), ("ear_size", 0.9), ("azimuth", 0.7), ("room", 0.0)];
+        let mut early = Spatializer::default();
+        settings.iter().for_each(|(id, v)| set(&early, id, *v));
+        activate(&mut early);
+        let mut late = Spatializer::default();
+        activate(&mut late);
+        settings.iter().for_each(|(id, v)| set(&late, id, *v));
+        assert!(export(&mut early, 20) == export(&mut late, 20));
+    }
+
+    /// Whoever turns a knob while the sound starts must not hold it up.
+    #[test]
+    fn a_turning_knob_does_not_block_the_start() {
+        let mut plugin = Spatializer::default();
+        activate(&mut plugin);
+        let before = Instant::now();
+        plugin.loaded.build();
+        let one_set = before.elapsed();
+        let (params, done) = (plugin.params.clone(), AtomicBool::new(false));
+        let waited = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let sizes = (0..1000).cycle().map(|i| i as f32 / 1000.0);
+                for size in sizes.take_while(|_| !done.load(Ordering::Relaxed)) {
+                    set_in(&params, "ear_size", size);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            std::thread::sleep(Duration::from_millis(20));
+            let before = Instant::now();
+            export(&mut plugin, 1);
+            done.store(true, Ordering::Relaxed);
+            before.elapsed()
+        });
+        assert!(waited < one_set * 6 + Duration::from_millis(500), "{waited:?} at {one_set:?} for a set of filters");
+    }
+
+    #[test]
+    fn an_export_waits_for_new_ears() {
+        let run = |change: bool| {
+            let mut plugin = Spatializer::default();
+            activate(&mut plugin);
+            let mut heard = export(&mut plugin, 100);
+            // Even if this computer is too busy to be faster than real time.
+            plugin.pace = Pace::ahead_by(20.0);
+            set(&plugin, "ears", if change { 1.0 } else { 0.0 });
+            heard.extend(export(&mut plugin, 20));
+            heard
+        };
+        let (first, second, without) = (run(true), run(true), run(false));
+        assert!(first == second, "two exports differ");
+        // The change is heard within the block after it.
+        let differs = first.iter().zip(&without).position(|(a, b)| a != b).unwrap() / 1024;
+        assert!((100..=101).contains(&differs), "new ears in block {differs}");
+    }
 
     fn number(state: &PluginState, id: &str) -> f32 {
         match state.params[id] {

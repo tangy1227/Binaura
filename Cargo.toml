@@ -18,6 +18,8 @@ crate-type = ["cdylib"]
 spatializer-engine = { path = "engine" }
 nice-plug = { version = "=0.4.2", features = ["assert_process_allocs"] }
 nice-plug-egui = "=0.5.1"
+# The CLAP definitions, in the version nice-plug uses (src/clap_entry.rs).
+clap-sys = "0.5.0"
 hrtf = "0.8.1"
 sofar = "0.3"
 anyhow = "1.0"
@@ -32,6 +34,11 @@ realfft = "3.3.0"
 # Editor: the widget crate, which shares its egui version (0.36) with nice-plug-egui.
 spatializer-ui = { path = "ui" }
 egui = "0.36"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Makes an Audio Unit out of the CLAP version, for Logic and GarageBand. It contains C++, which Apple's
+# command line tools compile; Rust needs those on a Mac anyway.
+clap-wrapper = { version = "=0.18.0", default-features = false, features = ["auv2", "parallel"] }
 
 [[example]]
 name = "renderer"

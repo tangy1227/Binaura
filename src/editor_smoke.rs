@@ -18,15 +18,15 @@ use egui::{vec2, Rect};
 use nice_plug::context::gui::GuiContext;
 use nice_plug::editor::{Editor, EditorHandle, ParentWindowHandle};
 use spatializer_ui::{PositionPad, Tokens};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC,
-    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, PtInRect,
+    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
 };
 use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, DispatchMessageW, GetClientRect, GetWindow, GetWindowRect, PeekMessageW,
-    PostMessageW, SetWindowPos, TranslateMessage, GW_CHILD, MSG, PM_REMOVE, SWP_NOMOVE, SWP_NOZORDER,
+    CreateWindowExW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetWindow, GetWindowRect,
+    PeekMessageW, PostMessageW, SetCursorPos, SetWindowPos, TranslateMessage, GW_CHILD, MSG, PM_REMOVE, SWP_NOMOVE, SWP_NOZORDER,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
@@ -47,7 +47,8 @@ fn pump(duration: Duration) {
     while Instant::now() < end {
         unsafe {
             let mut msg: MSG = zeroed();
-            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+            // Without a graphics card, drawing can take longer than a frame, and there is always another message.
+            while Instant::now() < end && PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -121,7 +122,16 @@ fn editor_smoke() {
         // Click near the left edge of the disc: azimuth should become ~90° left. All three messages
         // are queued before pumping: the first move makes baseview call TrackMouseEvent, and since
         // the real cursor is elsewhere Windows answers with WM_MOUSELEAVE, which egui-baseview
-        // treats as "pointer gone" and drops any button event after it.
+        // treats as "pointer gone" and drops any button event after it. A real cursor over the window
+        // would take part with its own position, so it waits outside meanwhile.
+        let (mut cursor, mut frame): (POINT, RECT) = (zeroed(), zeroed());
+        GetCursorPos(&mut cursor);
+        GetWindowRect(parent, &mut frame);
+        let in_the_way = PtInRect(&frame, cursor) != 0;
+        if in_the_way {
+            SetCursorPos(frame.right + 20, cursor.y);
+            pump(Duration::from_millis(100));
+        }
         let tokens = Tokens::dark();
         let pad = Layout::new(Rect::from_min_size(egui::Pos2::ZERO, vec2(WIDTH as f32, HEIGHT as f32)), &tokens).pad;
         let (disc, radius) = PositionPad::disc(&tokens, pad.min, pad.width());
@@ -130,6 +140,9 @@ fn editor_smoke() {
         PostMessageW(child, WM_LBUTTONDOWN, MK_LBUTTON, point(x, y));
         PostMessageW(child, WM_LBUTTONUP, 0, point(x, y));
         pump(Duration::from_millis(300));
+        if in_the_way {
+            SetCursorPos(cursor.x, cursor.y);
+        }
 
         drop(spawned);
         pump(Duration::from_millis(50));

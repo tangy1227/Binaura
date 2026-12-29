@@ -9,6 +9,8 @@ use nice_plug::prelude::*;
 use spatializer_engine::{HrtfOptions, RoomConfig, RoomKind, Settings};
 use spatializer_ui::{format_azimuth, format_elevation};
 
+use crate::filters::Waker;
+
 #[derive(Enum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoomChoice {
     #[id = "off"]
@@ -93,6 +95,9 @@ pub struct SpatializerParams {
     /// The window's pad leaves the distance alone. Saved with the session, but nothing to automate, so no parameter.
     #[persist = "distance_lock"]
     pub distance_lock: AtomicBool,
+
+    /// Called by the parameters behind [`Self::hrtf_options`].
+    pub filter_waker: Arc<Waker>,
 }
 
 fn angle(name: &str, limit: f32) -> FloatParam {
@@ -144,6 +149,7 @@ impl Default for SpatializerParams {
     fn default() -> Self {
         let engine = Settings::default();
         let ears = HrtfOptions::default();
+        let filter_waker = Arc::new(Waker::default());
         Self {
             azimuth: FloatParam::new("Azimuth", 0.0, FloatRange::Linear { min: -180.0, max: 180.0 })
                 .with_value_to_string(Arc::new(format_azimuth))
@@ -167,10 +173,10 @@ impl Default for SpatializerParams {
             room_size: percent("Room Size", engine.room.size, 0.5, 2.0),
             room_decay: percent("Room Decay", engine.room.decay, 0.5, 2.0),
 
-            ears: EnumParam::new("Ears", EarChoice::Average),
-            contrast: percent("Cue Contrast", ears.contrast, 0.5, 2.0),
+            ears: EnumParam::new("Ears", EarChoice::Average).with_callback(filter_waker.on_change()),
+            contrast: percent("Cue Contrast", ears.contrast, 0.5, 2.0).with_callback(filter_waker.on_change()),
             head_size: percent("Head Size", engine.head_size, 0.85, 1.15),
-            ear_size: percent("Ear Size", ears.ear_size, 0.85, 1.15),
+            ear_size: percent("Ear Size", ears.ear_size, 0.85, 1.15).with_callback(filter_waker.on_change()),
 
             head_yaw: angle("Head Yaw", 180.0),
             head_pitch: angle("Head Pitch", 90.0),
@@ -185,6 +191,7 @@ impl Default for SpatializerParams {
                 .with_string_to_value(formatters::s2v_bool_bypass())
                 .make_bypass(),
             distance_lock: AtomicBool::new(false),
+            filter_waker,
         }
     }
 }
