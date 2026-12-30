@@ -5,8 +5,8 @@ Date: 2026-09-12. Companion to AUDIT.md / RESEARCH.md / ROADMAP.md. Stack as fou
 eframe/egui 0.27 app on the `GUI` branch. The request template left `[MIN SIZE]` blank; I designed
 for **400 × 300 pt** upwards and the slice enforces that as its window minimum.
 
-Line references: `lib.rs` = `src/lib.rs`; `GUI:main.rs` = `origin/GUI:src/main.rs` (read with
-`git show`); `nih/…` = the nih-plug checkout at `~/.cargo/git/checkouts/nih-plug-*/f36931f/`.
+Line references: `lib.rs` = `src/lib.rs`; `GUI:main.rs` = `src/main.rs` on the
+`GUI` branch, which stayed in the archived `ase-project` repository; `nih/…` = the nih-plug checkout at `~/.cargo/git/checkouts/nih-plug-*/f36931f/`.
 
 ---
 

@@ -8,10 +8,10 @@ A real-time **binaural spatializer audio plugin** written in Rust using the [nic
 
 `SPATIALIZER.md` explains the algorithm, the measurements behind it and its limits. `AUDIT.md` describes the original version, which no longer exists in the code.
 
-## Branches (important)
+## Repository
 
-- **`main`** / **`retake_and_updates`** — the plugin (VST3/CLAP).
-- **`origin/GUI`** — a *separate, heavily divergent* implementation: a standalone `eframe`/`egui` desktop app (`src/main.rs`) for offline file rendering, plus a vendored C `libmysofa-sys` binding and a forked copy of the sofar `reader.rs`/`render.rs`. It is effectively a different project (crate name `proj`, not `ase-project`). Do not assume code/commands are shared across the two branches. The README's `cargo run` instruction and the "GUI ver." demo refer to this branch.
+- **`origin`** is [Binaura](https://github.com/tangy1227/Binaura), with one branch, **`main`**. The project moved there with its full history on 2026-12-30.
+- **`ase-project`**, if that remote is set up, is the [original course repository](https://github.com/tangy1227/ase-project). It is archived: nothing can be pushed to it. Its branch `GUI` is a *separate, heavily divergent* implementation: a standalone `eframe`/`egui` desktop app (`src/main.rs`) for offline file rendering, plus a vendored C `libmysofa-sys` binding and a forked copy of the sofar `reader.rs`/`render.rs`. Do not assume that code or commands are shared with it.
 
 ## Build / run / test
 
