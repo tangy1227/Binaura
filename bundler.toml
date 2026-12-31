@@ -1,0 +1,3 @@
+# What `cargo xtask bundle binaura` calls the finished plugins.
+[binaura]
+name = "Binaura"

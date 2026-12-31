@@ -3,7 +3,7 @@
 An audio plugin that places a sound anywhere around your head, for headphones. It works out what each of your ears would
 hear from that direction and distance, inside a simulated room. VST3 and CLAP, on a Mac also Audio Unit. Written in Rust.
 
-> In your DAW the plugin still goes by its old name, **Spatializer**.
+![The plugin window: the source around the head on the left, what each ear gets on the right](fig/window.png)
 
 ## What it does
 
@@ -31,16 +31,19 @@ There are no ready-made downloads yet. You need [Rust](https://rustup.rs), on a 
 ```shell
 git clone https://github.com/tangy1227/Binaura.git
 cd Binaura
-cargo xtask bundle ase-project --release
+cargo xtask bundle binaura --release
 ```
 
 Quit your DAW, copy the format it uses from `target/bundled/` to the right folder, and let it scan for new plugins:
 
 | | For | Mac | Windows |
 |---|---|---|---|
-| `ase-project.vst3` | Ableton Live, FL Studio, Cubase, Studio One, REAPER, Bitwig | `~/Library/Audio/Plug-Ins/VST3/` | `C:\Program Files\Common Files\VST3\` |
-| `ase-project.component` | Logic, GarageBand | `~/Library/Audio/Plug-Ins/Components/` | – |
-| `ase-project.clap` | Bitwig, REAPER, FL Studio, Studio One | `~/Library/Audio/Plug-Ins/CLAP/` | `C:\Program Files\Common Files\CLAP\` |
+| `Binaura.vst3` | Ableton Live, FL Studio, Cubase, Studio One, REAPER, Bitwig | `~/Library/Audio/Plug-Ins/VST3/` | `C:\Program Files\Common Files\VST3\` |
+| `Binaura.component` | Logic, GarageBand | `~/Library/Audio/Plug-Ins/Components/` | – |
+| `Binaura.clap` | Bitwig, REAPER, FL Studio, Studio One | `~/Library/Audio/Plug-Ins/CLAP/` | `C:\Program Files\Common Files\CLAP\` |
+
+If you still have the plugin under its old name, Spatializer (`ase-project.vst3`), delete it first: a DAW takes the two
+for the same plugin. Binaura has kept the internal ids, so that projects saved with Spatializer find it.
 
 Pro Tools is not supported. In Logic, choose *Mono → Stereo* on mono tracks. Listen on headphones: on speakers the effect
 is lost.

@@ -1,10 +1,11 @@
 workspace = { members = ["xtask", "ui", "engine"] }
 
 [package]
-name = "ase-project"
-version = "0.3.0"
+name = "binaura"
+version = "0.4.0"
 edition = "2021"
-description = "Spatializer Plugin for Audio Software Engineering."
+description = "Binaural spatializer plugin for headphones"
+homepage = "https://github.com/tangy1227/Binaura"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 

@@ -9,7 +9,7 @@ fn main() -> nice_plug_xtask::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let bundled = args.first().is_some_and(|command| command.starts_with("bundle"));
     let for_a_mac = cfg!(target_os = "macos") && !args.iter().any(|a| a.contains("windows") || a.contains("linux"));
-    if bundled && for_a_mac && args.iter().any(|a| a == "ase-project") {
+    if bundled && for_a_mac && args.iter().any(|a| a == "binaura") {
         let target = std::env::var_os("CARGO_TARGET_DIR").map_or("target".into(), PathBuf::from);
         audio_unit::bundle(&target.join("bundled"), &plugin_version()?)?;
     }

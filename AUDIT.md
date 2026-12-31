@@ -1,8 +1,9 @@
 # AUDIT — ase-project binaural spatializer (main branch)
 
 > **Status 2026-12-25:** this describes the original `src/lib.rs`, which has since been replaced by
-> `engine/` (see `SPATIALIZER.md`). F1–F10, F12 and F13 are resolved. Still open: F11 (sources closer than
-> 1 m can exceed 0 dBFS), F14 (unused dependencies) and F15 (metadata). Line numbers refer to commit 7ffdfce.
+> `engine/` (see `SPATIALIZER.md`). F1–F10, F12 and F13 are resolved, F11 and most
+> of F15 since 2026-12-30 as well. Still open: F14 (unused dependencies) and the VST3 category from F15.
+> Line numbers refer to commit 7ffdfce.
 
 Date: 2026-09-12. Scope: `src/lib.rs` (the only compiled source), the `sofar` 0.3.0 crate it delegates
 DSP to, and the nih-plug wrapper (`f36931f`) that hosts it. Measurements were taken with

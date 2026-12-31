@@ -23,7 +23,7 @@ use crate::controls::{choice, columns, set_once, toggle, Rows, Slider, SLIDER_HE
 use crate::help::{self, explain, explain_area, Help};
 use crate::params::{EarChoice, RoomChoice};
 use crate::tap::{Tap, TapReader};
-use crate::SpatializerParams;
+use crate::{Spatializer, SpatializerParams};
 
 /// Editor size in logical pixels. The layout is responsive, so this is only the default.
 pub const WIDTH: u32 = 880;
@@ -90,7 +90,7 @@ impl EditorShared {
 pub fn create(params: Arc<SpatializerParams>, shared: Arc<EditorShared>) -> Option<EguiEditor<SpatializerApp>> {
     let (window, repaint) = (shared.window.clone(), shared.repaint.clone());
     let settings = EguiNiceSettings::new()
-        .with_tile("Spatializer")
+        .with_tile(Spatializer::NAME)
         .with_resize_hint(ResizeHint::resizable().with_min_logical_size(MIN_SIZE));
     create_egui_editor(window, repaint, settings, SpatializerApp::new(params, shared))
 }
@@ -252,7 +252,7 @@ impl SpatializerApp {
         let (p, rect) = (tokens.palette, parts.header);
         let s = |n: f32| tokens.space(n);
         let raw = self.params.bypass.value();
-        let title = ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, "Spatializer", tokens.font(tokens.type_scale.title), p.ink);
+        let title = ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, Spatializer::NAME, tokens.font(tokens.type_scale.title), p.ink);
         let (text, ink, about) = match (raw, mono) {
             (true, _) => ("Raw input", p.accent, help::LISTENING_TO_RAW),
             (false, true) => ("Mono to binaural", p.ink_muted, help::MONO),

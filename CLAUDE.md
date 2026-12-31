@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A real-time **binaural spatializer audio plugin** written in Rust using the [nice-plug](https://codeberg.org/RustAudio/nice-plug) framework (the community fork of nih-plug, which the plugin used until 2026-12). It places a mono or stereo input at a 3D position around the listener's head, inside a simulated room, for headphones. A stereo input becomes two sources, left at `azimuth + width/2` and right at `azimuth − width/2`. Builds as a **VST3 + CLAP** plugin with an egui window, on a Mac also as an **Audio Unit** (for Logic and GarageBand). Originally a Georgia Tech "Audio Software Engineering" (ASE) course group project.
+**Binaura**, a real-time **binaural spatializer audio plugin** written in Rust using the [nice-plug](https://codeberg.org/RustAudio/nice-plug) framework (the community fork of nih-plug, which the plugin used until 2026-12). It places a mono or stereo input at a 3D position around the listener's head, inside a simulated room, for headphones. A stereo input becomes two sources, left at `azimuth + width/2` and right at `azimuth − width/2`. Builds as a **VST3 + CLAP** plugin with an egui window, on a Mac also as an **Audio Unit** (for Logic and GarageBand). Originally a Georgia Tech "Audio Software Engineering" (ASE) course group project.
 
 `SPATIALIZER.md` explains the algorithm, the measurements behind it and its limits. `AUDIT.md` describes the original version, which no longer exists in the code.
 
@@ -20,9 +20,9 @@ A real-time **binaural spatializer audio plugin** written in Rust using the [nic
 ```shell
 # Bundle the VST3 + CLAP plugin (uses nice-plug's xtask; alias defined in .cargo/config.toml), on a Mac also the
 # Audio Unit (xtask/src/audio_unit.rs)
-cargo xtask bundle ase-project --release      # output under target/bundled/
+cargo xtask bundle binaura --release          # Binaura.* under target/bundled/
 # For Apple silicon and Intel Macs at once; needs `rustup target add x86_64-apple-darwin aarch64-apple-darwin`
-cargo xtask bundle-universal ase-project --release
+cargo xtask bundle-universal binaura --release
 
 cargo test -p spatializer-engine              # physics, cues, limiter, real-time safety (a few seconds)
 cargo test --lib                              # parameters, old sessions, the whole window with a simulated mouse
@@ -34,7 +34,7 @@ cargo run --release -p spatializer-engine --example render -- audio/Melody_mono.
 
 # Window smoke test (Windows only, opens a window for ~1 s): spawns the window in a parent
 # window like a host would, clicks the pad, checks the begin/set/end gesture reaches the host.
-cargo test --release -p ase-project editor_smoke -- --ignored --nocapture
+cargo test --release -p binaura editor_smoke -- --ignored --nocapture
 # EDITOR_SMOKE_SCREENSHOT=editor.bmp additionally saves what the window drew
 
 # Standalone widget prototype (eframe), and the old rotating-source demo
@@ -46,7 +46,7 @@ Note: `cargo run` without an example does **not** work on `main`: the crate is a
 
 The `sofa_read.py` helper (`pip install sofar`) just inspects a SOFA file's IR/position array shapes; it is not part of the build.
 
-**Installing for a DAW:** copy `target/bundled/ase-project.vst3` (a folder) to `C:\Program Files\Common Files\VST3\` and/or `ase-project.clap` to `...\Common Files\CLAP\`. Close the DAW first — a loaded plugin DLL is locked. On macOS the folders are `~/Library/Audio/Plug-Ins/VST3/`, `.../CLAP/` and, for `ase-project.component`, `.../Components/`. The bundles are only signed ad hoc: fine for copying with `scp`, but a downloaded copy is blocked by macOS until it is signed and notarized.
+**Installing for a DAW:** copy `target/bundled/Binaura.vst3` (a folder) to `C:\Program Files\Common Files\VST3\` and/or `Binaura.clap` to `...\Common Files\CLAP\`. Close the DAW first — a loaded plugin DLL is locked. On macOS the folders are `~/Library/Audio/Plug-Ins/VST3/`, `.../CLAP/` and, for `Binaura.component`, `.../Components/`. The bundles are only signed ad hoc: fine for copying with `scp`, but a downloaded copy is blocked by macOS until it is signed and notarized.
 
 **Checking it for DAWs:** besides `cargo test`, the last full check (2026-12-28; Mac, and the Windows version for Intel/AMD and for ARM under Wine) used
 - `auval -strict -v aufx Spat Gtas` for an installed Audio Unit. It must run in the logged-in desktop session, not over SSH. macOS remembers an Audio Unit's `Info.plist` by its version number.
@@ -94,5 +94,5 @@ These files are **not** referenced by any `mod` declaration, so they are exclude
 - **nice-plug has no maintainer** (its README, 2026-12-18), so its versions are pinned exactly and fixes have to be made here. Open bugs that could matter: on Linux a VST3 window can kill the background thread while it opens (issue 110) or open blank in REAPER (issue 95, fixed in nice-plug-egui 0.6.0, which needs egui 0.37); in FL Studio a window can freeze (issue 109, `fix_frame` below is the reported cure).
 - **`cargo update` can break `cargo xtask`** on Rust 1.96: `cargo-platform` 0.3.5 needs 1.97. Go back with `cargo update -p cargo-platform --precise 0.3.3`.
 - **Editor size on Windows:** the host's frame starts at 100 %, and nice-plug 0.4.2 drops the window's request for the monitor's scale (its pull request 96, not merged), which would cut off part of the window. `SpatializerApp::fix_frame` asks again once the window is open. Checked under Wine at 100, 125, 150 and 200 % in six kinds of host (without it the window is cut off there), not yet on real Windows. With OpenGL, baseview follows the *process* DPI awareness.
-- **Placeholder metadata:** `URL` is a rickroll and `EMAIL`/`VENDOR` are stubs in the `Plugin` impl.
+- **The plugin was called "Spatializer" by "Group 1"** (`ase-project.vst3`) until 2026-12-30. Names are in `src/lib.rs` (`NAME`, `VENDOR`; the window's title follows), `xtask/src/audio_unit.rs` and `bundler.toml`. The CLAP id, the VST3 class id and the Audio Unit's codes are still the old ones: projects find the plugin by them, so never change them. With both files installed, a DAW may load either.
 - Several entries in the root `Cargo.toml` (`hrtf`, `cpal`, `criterion`, `rand`, `ringbuf`, ...) are unused; `sofar` is only used by the examples.

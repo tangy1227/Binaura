@@ -6,21 +6,24 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 
+/// The name from `bundler.toml`.
+const BUNDLE: &str = "Binaura";
+
 /// What a session on the user's disk remembers the plugin by. Never change these.
 const TYPE: &str = "aufx";
 const SUBTYPE: &str = "Spat";
 const MANUFACTURER: &str = "Gtas";
 
-/// Makes `ase-project.component` next to the other bundles, from the library in `ase-project.vst3`.
+/// Makes `Binaura.component` next to the other bundles, from the library in `Binaura.vst3`.
 pub fn bundle(bundled: &Path, version: &str) -> io::Result<()> {
-    let library = bundled.join("ase-project.vst3/Contents/MacOS/ase-project");
-    let component = bundled.join("ase-project.component");
+    let library = bundled.join(format!("{BUNDLE}.vst3/Contents/MacOS/{BUNDLE}"));
+    let component = bundled.join(format!("{BUNDLE}.component"));
     if component.exists() {
         fs::remove_dir_all(&component)?;
     }
     let contents = component.join("Contents");
     fs::create_dir_all(contents.join("MacOS"))?;
-    fs::copy(library, contents.join("MacOS/ase-project"))?;
+    fs::copy(library, contents.join("MacOS").join(BUNDLE))?;
     fs::write(contents.join("PkgInfo"), "BNDL????")?;
     fs::write(contents.join("Info.plist"), info_plist(version))?;
 
@@ -44,10 +47,10 @@ fn info_plist(version: &str) -> String {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleExecutable</key><string>ase-project</string>
-  <key>CFBundleIdentifier</key><string>com.nice-plug.ase-project.audiounit</string>
-  <key>CFBundleName</key><string>Spatializer</string>
-  <key>CFBundleDisplayName</key><string>Spatializer</string>
+  <key>CFBundleExecutable</key><string>{BUNDLE}</string>
+  <key>CFBundleIdentifier</key><string>com.nice-plug.binaura.audiounit</string>
+  <key>CFBundleName</key><string>{BUNDLE}</string>
+  <key>CFBundleDisplayName</key><string>{BUNDLE}</string>
   <key>CFBundlePackageType</key><string>BNDL</string>
   <key>CFBundleSignature</key><string>????</string>
   <key>CFBundleShortVersionString</key><string>{version}</string>
@@ -58,8 +61,8 @@ fn info_plist(version: &str) -> String {
   <key>AudioComponents</key>
   <array>
     <dict>
-      <key>name</key><string>Group 1: Spatializer</string>
-      <key>description</key><string>Binaural spatializer</string>
+      <key>name</key><string>Binaura: Binaura</string>
+      <key>description</key><string>Binaural spatializer for headphones</string>
       <key>factoryFunction</key><string>SpatializerAudioUnitFactory</string>
       <key>type</key><string>{TYPE}</string>
       <key>subtype</key><string>{SUBTYPE}</string>

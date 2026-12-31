@@ -4,7 +4,7 @@
 //! Opens a window on the desktop for about a second, so it is `#[ignore]`d by default:
 //!
 //! ```shell
-//! cargo test --release -p ase-project editor_smoke -- --ignored --nocapture
+//! cargo test --release -p binaura editor_smoke -- --ignored --nocapture
 //! # optional: EDITOR_SMOKE_SCREENSHOT=editor.bmp saves what the window drew
 //! ```
 
@@ -70,7 +70,7 @@ fn editor_smoke() {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
         let class = wide("STATIC");
-        let title = wide("Spatializer editor smoke test");
+        let title = wide("Binaura editor smoke test");
         let parent = CreateWindowExW(
             WS_EX_TOPMOST,
             class.as_ptr(),

@@ -93,10 +93,10 @@ impl Default for Spatializer {
 }
 
 impl Plugin for Spatializer {
-    const NAME: &'static str = "Spatializer";
-    const VENDOR: &'static str = "Group 1";
-    const URL: &'static str = "https://youtu.be/dQw4w9WgXcQ"; // env!("CARGO_PKG_HOMEPAGE");
-    const EMAIL: &'static str = "N/A";
+    const NAME: &'static str = "Binaura";
+    const VENDOR: &'static str = "Binaura";
+    const URL: &'static str = env!("CARGO_PKG_HOMEPAGE");
+    const EMAIL: &'static str = "";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 
     const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[
@@ -253,9 +253,11 @@ impl Plugin for Spatializer {
     }
 }
 
+// The ids are from the time when the plugin was called Spatializer. Projects find it by them: never change them.
+
 impl ClapPlugin for Spatializer {
     const CLAP_ID: &'static str = "edu.gatech.ase-project";
-    const CLAP_DESCRIPTION: Option<&'static str> = Some("A spatializer plugin");
+    const CLAP_DESCRIPTION: Option<&'static str> = Some("Binaural spatializer for headphones");
     const CLAP_MANUAL_URL: Option<&'static str> = Some(Self::URL);
     const CLAP_SUPPORT_URL: Option<&'static str> = None;
     const CLAP_FEATURES: &'static [ClapFeature] = &[
@@ -267,7 +269,7 @@ impl ClapPlugin for Spatializer {
 }
 
 impl Vst3Plugin for Spatializer {
-    const VST3_CLASS_ID: [u8; 16] = *b"ASE-Spatial-Plug"; // Have to be 16 characters?
+    const VST3_CLASS_ID: [u8; 16] = *b"ASE-Spatial-Plug";
     const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] =
         &[Vst3SubCategory::Fx, Vst3SubCategory::Tools];
 }

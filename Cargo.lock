@@ -145,31 +145,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "175571dd1d178ced59193a6fc02dde1b972eb0bc56c892cde9beeceac5bf0f6b"
 
 [[package]]
-name = "ase-project"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "assert_approx_eq",
- "clap-sys",
- "clap-wrapper",
- "cpal",
- "criterion",
- "egui",
- "hound",
- "hrtf",
- "nice-plug",
- "nice-plug-egui",
- "parking_lot",
- "rand",
- "realfft",
- "ringbuf",
- "sofar",
- "spatializer-engine",
- "spatializer-ui",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "assert_approx_eq"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -289,6 +264,31 @@ dependencies = [
  "x11-dl",
  "x11rb",
  "xkbcommon-dl",
+]
+
+[[package]]
+name = "binaura"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "assert_approx_eq",
+ "clap-sys",
+ "clap-wrapper",
+ "cpal",
+ "criterion",
+ "egui",
+ "hound",
+ "hrtf",
+ "nice-plug",
+ "nice-plug-egui",
+ "parking_lot",
+ "rand",
+ "realfft",
+ "ringbuf",
+ "sofar",
+ "spatializer-engine",
+ "spatializer-ui",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
