@@ -5,6 +5,7 @@ name = "binaura"
 version = "0.4.0"
 edition = "2021"
 description = "Binaural spatializer plugin for headphones"
+license = "MIT"
 homepage = "https://github.com/tangy1227/Binaura"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
@@ -23,15 +24,9 @@ nice-plug-egui = "=0.5.1"
 clap-sys = "0.5.0"
 hrtf = "0.8.1"
 sofar = "0.3"
-anyhow = "1.0"
 assert_approx_eq = "1.1"
-hound = "3.5"
-cpal = "0.15"
 criterion = "0.4"
-rand = "0.8"
-ringbuf = "0.3"
 parking_lot = "0.12"
-realfft = "3.3.0"
 # Editor: the widget crate, which shares its egui version (0.36) with nice-plug-egui.
 spatializer-ui = { path = "ui" }
 egui = "0.36"
@@ -40,9 +35,6 @@ egui = "0.36"
 # Makes an Audio Unit out of the CLAP version, for Logic and GarageBand. It contains C++, which Apple's
 # command line tools compile; Rust needs those on a Mac anyway.
 clap-wrapper = { version = "=0.18.0", default-features = false, features = ["auv2", "parallel"] }
-
-[[example]]
-name = "renderer"
 
 [target.'cfg(windows)'.dev-dependencies]
 # Editor smoke test (src/editor_smoke.rs): a parent window, a message loop and a screen grab.

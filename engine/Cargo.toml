@@ -3,6 +3,8 @@ name = "spatializer-engine"
 version = "0.1.0"
 edition = "2021"
 description = "Binaural rendering engine: HRTF synthesis, near field, room reflections and late reverberation."
+# The code is MIT, the head data in assets/hrtf.bin is CC BY-SA (assets/README.md).
+license = "MIT AND CC-BY-SA-4.0"
 publish = false
 
 [dependencies]

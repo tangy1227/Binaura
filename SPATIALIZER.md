@@ -171,7 +171,7 @@ All of them are in the plugin window; *Help* at the top explains each one while 
 ```shell
 cargo test -p spatializer-engine     # physics, cues and real-time safety, a few seconds
 cargo test --lib                     # parameters, sessions saved by earlier versions, the window
-cargo run --release -p spatializer-engine --example render -- audio/Melody_mono.wav out.wav az=0..360 room=studio
+cargo run --release -p spatializer-engine --example render -- audio/plucked_melody.wav out.wav az=0..360 room=studio
 ```
 
 Rebuilding `engine/assets/hrtf.bin` needs the HUTUBS files, which are not in this repository:

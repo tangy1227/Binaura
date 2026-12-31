@@ -51,7 +51,7 @@ is lost.
 To hear it without a DAW, let the melody in `audio/` circle around your head and open `out.wav`:
 
 ```shell
-cargo run --release -p spatializer-engine --example render -- audio/Melody_mono.wav out.wav az=0..360 room=studio
+cargo run --release -p spatializer-engine --example render -- audio/plucked_melody.wav out.wav az=0..360 room=studio
 ```
 
 ## Documents
@@ -69,5 +69,15 @@ and Jingyan for the Audio Software Engineering course at Georgia Tech. Its full 
 version, with its documentation and demo videos, stays there.
 
 The built-in head data comes from two published measurements: the Neumann KU100 by Benjamin Bernschütz (TH Köln) and the
-HUTUBS database (TU Berlin). It is available under CC BY-SA 4.0; [engine/assets/README.md](engine/assets/README.md) has
-the details.
+HUTUBS database (TU Berlin).
+
+## Licence
+
+Binaura is open source under the [MIT licence](LICENSE): you may use, change, share and sell it, as long as you keep the
+copyright notice. That covers the code, the documents and the melody in `audio/`, which was computed for this project.
+
+The head data has its own licences, which ask you to name the sources and to share changed data under the same terms:
+
+- `engine/assets/hrtf.bin`, which is also inside the finished plugin: CC BY-SA 4.0,
+  [sources and changes](engine/assets/README.md)
+- `SOFA-data/HRIR_FULL2DEG.sofa`, the original KU100 measurement: CC BY-SA 3.0, [source](SOFA-data/README.md)

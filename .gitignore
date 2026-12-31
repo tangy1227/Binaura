@@ -4,3 +4,7 @@
 *.DS_Store
 
 /renders
+
+# Recordings for trying things out that are not ours to publish
+/audio/guitar_stereo.wav
+/audio/Melody_mono.wav

@@ -6,6 +6,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **Binaura**, a real-time **binaural spatializer audio plugin** written in Rust using the [nice-plug](https://codeberg.org/RustAudio/nice-plug) framework (the community fork of nih-plug, which the plugin used until 2026-12). It places a mono or stereo input at a 3D position around the listener's head, inside a simulated room, for headphones. A stereo input becomes two sources, left at `azimuth + width/2` and right at `azimuth − width/2`. Builds as a **VST3 + CLAP** plugin with an egui window, on a Mac also as an **Audio Unit** (for Logic and GarageBand). Originally a Georgia Tech "Audio Software Engineering" (ASE) course group project.
 
+Open source under the MIT licence since 2026-12-31; the head data is under CC BY-SA. **Only add code, data and recordings that may be published under these terms.** Clips from sample libraries may not, not even as test material: keep them out of git, as `.gitignore` does with two in `audio/`. `audio/plucked_melody.wav` was computed for this project.
+
 `SPATIALIZER.md` explains the algorithm, the measurements behind it and its limits. `AUDIT.md` describes the original version, which no longer exists in the code.
 
 ## Repository
@@ -30,21 +32,18 @@ cargo test -p spatializer-ui --lib            # what the scope measures, geometr
 cargo test -p spatializer-engine rooms_decay  # a single test by name
 
 # Render a file offline through the engine; all options are listed at the top of the example
-cargo run --release -p spatializer-engine --example render -- audio/Melody_mono.wav out.wav az=0..360 room=studio
+cargo run --release -p spatializer-engine --example render -- audio/plucked_melody.wav out.wav az=0..360 room=studio
 
 # Window smoke test (Windows only, opens a window for ~1 s): spawns the window in a parent
 # window like a host would, clicks the pad, checks the begin/set/end gesture reaches the host.
 cargo test --release -p binaura editor_smoke -- --ignored --nocapture
 # EDITOR_SMOKE_SCREENSHOT=editor.bmp additionally saves what the window drew
 
-# Standalone widget prototype (eframe), and the old rotating-source demo
+# Standalone widget prototype (eframe)
 cargo run -p spatializer-ui --release --example position_widget
-cargo run --release --example renderer -- audio/Melody_mono.wav SOFA-data/HRIR_FULL2DEG.sofa
 ```
 
 Note: `cargo run` without an example does **not** work on `main`: the crate is a `cdylib` without a binary. The first build compiles a few hundred crates, so it is slow. The engine is always compiled with optimisation, even in debug builds (see the profile overrides in `Cargo.toml`).
-
-The `sofa_read.py` helper (`pip install sofar`) just inspects a SOFA file's IR/position array shapes; it is not part of the build.
 
 **Installing for a DAW:** copy `target/bundled/Binaura.vst3` (a folder) to `C:\Program Files\Common Files\VST3\` and/or `Binaura.clap` to `...\Common Files\CLAP\`. Close the DAW first — a loaded plugin DLL is locked. On macOS the folders are `~/Library/Audio/Plug-Ins/VST3/`, `.../CLAP/` and, for `Binaura.component`, `.../Components/`. The bundles are only signed ad hoc: fine for copying with `scp`, but a downloaded copy is blocked by macOS until it is signed and notarized.
 
@@ -77,12 +76,6 @@ Conventions: azimuth is positive to the **left**, x front, y left, z up; angles 
 
 Rules that the tests enforce: no allocation in `Engine::process`, output independent of block size, non-finite input treated as silence.
 
-### Dead / experimental code (not compiled)
-
-These files are **not** referenced by any `mod` declaration, so they are excluded from the build. They belong to version 0.1:
-- `src/lib_ola.rs` — an alternative `process()` that does manual STFT overlap-add FFT convolution (`realfft` + nih-plug's `StftHelper`) instead of sofar's `Renderer`.
-- `src/spatializer_efx.rs` — a `SpatializerEfx` helper struct plus a few old `#[test]`s (they render `audio/Melody_mono.wav` to an `output.wav`).
-
 ## Known issues / gotchas (read before changing DSP code)
 
 - **Filters must stay short.** A filter's response, including anything before its onset, must fit in three quarters of the FFT. What does not fit wraps around and is heard as distortion that depends on the position within the hop. This is why room colour is a recursive `Shelf` and why the interpolation make-up gain is smoothed over frequency. **Never multiply a filter by a bare gain per frequency:** without phase, half of its response lies before the onset. That was audible as a buzz at close range until 2026-12-27. Give it minimum phase first (`MinPhase` and `Fitter` in `hrtf.rs`, as `nearfield.rs` does), and test it at every distance, not only at 1 m.
@@ -95,4 +88,4 @@ These files are **not** referenced by any `mod` declaration, so they are exclude
 - **`cargo update` can break `cargo xtask`** on Rust 1.96: `cargo-platform` 0.3.5 needs 1.97. Go back with `cargo update -p cargo-platform --precise 0.3.3`.
 - **Editor size on Windows:** the host's frame starts at 100 %, and nice-plug 0.4.2 drops the window's request for the monitor's scale (its pull request 96, not merged), which would cut off part of the window. `SpatializerApp::fix_frame` asks again once the window is open. Checked under Wine at 100, 125, 150 and 200 % in six kinds of host (without it the window is cut off there), not yet on real Windows. With OpenGL, baseview follows the *process* DPI awareness.
 - **The plugin was called "Spatializer" by "Group 1"** (`ase-project.vst3`) until 2026-12-30. Names are in `src/lib.rs` (`NAME`, `VENDOR`; the window's title follows), `xtask/src/audio_unit.rs` and `bundler.toml`. The CLAP id, the VST3 class id and the Audio Unit's codes are still the old ones: projects find the plugin by them, so never change them. With both files installed, a DAW may load either.
-- Several entries in the root `Cargo.toml` (`hrtf`, `cpal`, `criterion`, `rand`, `ringbuf`, ...) are unused; `sofar` is only used by the examples.
+- `hrtf`, `assert_approx_eq` and `criterion` in the root `Cargo.toml` are unused; `sofar` is only used by the examples.

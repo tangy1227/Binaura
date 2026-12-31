@@ -3,6 +3,7 @@ name = "spatializer-ui"
 version = "0.1.0"
 edition = "2021"
 description = "Framework-agnostic egui widgets and design tokens for the spatializer plugin UI."
+license = "MIT"
 publish = false
 
 [dependencies]
